@@ -249,6 +249,12 @@ RX_DROP_WARN_INTERVAL_SECONDS = 60.0
 # create/update/delete also clears the cache via invalidate_plugin_cache.
 STREAM_ROUTE_CACHE_TTL_SECONDS = 10.0
 
+# Custom CoT attributes come from plugin (sometimes external) data. Values
+# and names longer than these are dropped, with a warning, rather than
+# truncated: a cut-off icon path or symbol code would be silently wrong.
+MAX_COT_ATTRIB_LENGTH = 1024
+MAX_COT_ATTRIB_NAME_LENGTH = 64
+
 
 class QueuedCOTService:
     """
@@ -3758,7 +3764,18 @@ class QueuedCOTService:
                             "_attributes"
                         ].items():
                             if attr_name not in PROTECTED_ELEMENTS["event"]:
-                                event_element.set(attr_name, str(attr_value))
+                                if not QueuedCOTService._is_valid_xml_name(
+                                    attr_name
+                                ):
+                                    logger.warning(
+                                        f"Invalid XML attribute name: {attr_name!r:.80}"
+                                    )
+                                    continue
+                                value = QueuedCOTService._bounded_attrib_value(
+                                    attr_value, f"event@{attr_name}"
+                                )
+                                if value is not None:
+                                    event_element.set(attr_name, value)
                             else:
                                 logger.warning(
                                     f"Skipping protected event attribute: {attr_name}"
@@ -3778,7 +3795,9 @@ class QueuedCOTService:
 
                         # Sanitize element name (basic XML name validation)
                         if not QueuedCOTService._is_valid_xml_name(elem_name):
-                            logger.warning(f"Invalid XML element name: {elem_name}")
+                            logger.warning(
+                                f"Invalid XML element name: {elem_name!r:.80}"
+                            )
                             continue
 
                         # Create the element under detail
@@ -3788,7 +3807,11 @@ class QueuedCOTService:
                         if isinstance(elem_data, dict):
                             # Handle text content
                             if "_text" in elem_data:
-                                custom_elem.text = str(elem_data["_text"])
+                                custom_elem.text = (
+                                    QueuedCOTService._bounded_attrib_value(
+                                        elem_data["_text"], elem_name
+                                    )
+                                )
 
                             # Handle XML attributes
                             if "_attributes" in elem_data:
@@ -3796,7 +3819,11 @@ class QueuedCOTService:
                                     "_attributes"
                                 ].items():
                                     if QueuedCOTService._is_valid_xml_name(attr_name):
-                                        custom_elem.set(attr_name, str(attr_value))
+                                        value = QueuedCOTService._bounded_attrib_value(
+                                            attr_value, f"{elem_name}@{attr_name}"
+                                        )
+                                        if value is not None:
+                                            custom_elem.set(attr_name, value)
 
                             # Handle subelements (any key that's not special)
                             for sub_name, sub_value in elem_data.items():
@@ -3805,16 +3832,27 @@ class QueuedCOTService:
                                         sub_elem = etree.SubElement(
                                             custom_elem, sub_name
                                         )
+                                        sub_label = f"{elem_name}/{sub_name}"
                                         if isinstance(sub_value, str):
-                                            sub_elem.text = sub_value
+                                            sub_elem.text = (
+                                                QueuedCOTService._bounded_attrib_value(
+                                                    sub_value, sub_label
+                                                )
+                                            )
                                         elif (
                                             isinstance(sub_value, dict)
                                             and "_text" in sub_value
                                         ):
-                                            sub_elem.text = str(sub_value["_text"])
+                                            sub_elem.text = (
+                                                QueuedCOTService._bounded_attrib_value(
+                                                    sub_value["_text"], sub_label
+                                                )
+                                            )
                         elif isinstance(elem_data, str):
                             # Simple string value becomes text content
-                            custom_elem.text = elem_data
+                            custom_elem.text = QueuedCOTService._bounded_attrib_value(
+                                elem_data, elem_name
+                            )
 
         except Exception as e:
             logger.error(f"Error applying custom CoT attributes: {e}")
@@ -3997,6 +4035,19 @@ class QueuedCOTService:
         return xml_bytes
 
     @staticmethod
+    def _bounded_attrib_value(value: Any, label: str) -> Optional[str]:
+        """Return a custom CoT value as a string, or None if it is longer
+        than MAX_COT_ATTRIB_LENGTH (dropped with a warning, not truncated)."""
+        text = str(value)
+        if len(text) > MAX_COT_ATTRIB_LENGTH:
+            logger.warning(
+                f"Custom CoT value for '{label}' exceeds "
+                f"{MAX_COT_ATTRIB_LENGTH} characters ({len(text)}); dropped"
+            )
+            return None
+        return text
+
+    @staticmethod
     def _is_valid_xml_name(name: str) -> bool:
         """
         Validate XML element/attribute name to prevent injection.
@@ -4010,6 +4061,8 @@ class QueuedCOTService:
         import re
 
         if not name or not isinstance(name, str):
+            return False
+        if len(name) > MAX_COT_ATTRIB_NAME_LENGTH:
             return False
 
         # XML name rules: start with letter/underscore, followed by letters/digits/hyphens/periods/underscores
