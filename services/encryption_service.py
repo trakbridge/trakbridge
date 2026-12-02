@@ -25,6 +25,7 @@ Created: 18-Jul-2025
 import base64
 import binascii
 import hashlib
+import json
 import logging
 
 # Standard library imports
@@ -51,9 +52,16 @@ logger = get_module_logger(__name__)
 class EncryptionService:
     """Enhanced service for encrypting and decrypting sensitive configuration data"""
 
+    # Length of the random PBKDF2 salt stored in ENC:v2 values
+    SALT_BYTES = 16
+
     def __init__(self, master_key: Optional[str] = None):
         self._master_key = master_key or self._get_or_create_master_key()
-        self._cipher_suite = None
+        # Random salt for values this instance encrypts; it travels inside
+        # each ENC:v2 value, so nothing extra has to be persisted
+        self._salt = secrets.token_bytes(self.SALT_BYTES)
+        # Fernet ciphers derived from the master key, cached per salt
+        self._ciphers: Dict[bytes, Fernet] = {}
 
     @staticmethod
     def _get_or_create_master_key() -> str:
@@ -108,13 +116,10 @@ class EncryptionService:
 
         return master_key
 
-    def _get_cipher_suite(self) -> Fernet:
-        """Get or create the cipher suite for encryption/decryption"""
-        if self._cipher_suite is None:
-            # Use dynamic salt based on application context
-            app_context = os.environ.get("TB_ID", "tb_default")
-            salt = hashlib.sha256(f"{app_context}_salt_2024".encode()).digest()[:16]
-
+    def _cipher_for_salt(self, salt: bytes) -> Fernet:
+        """Get (deriving once, then caching) the cipher for a salt"""
+        cipher = self._ciphers.get(salt)
+        if cipher is None:
             master_key_bytes = self._master_key.encode()
 
             kdf = PBKDF2HMAC(
@@ -125,9 +130,20 @@ class EncryptionService:
             )
 
             key = base64.urlsafe_b64encode(kdf.derive(master_key_bytes))
-            self._cipher_suite = Fernet(key)
+            cipher = Fernet(key)
+            self._ciphers[salt] = cipher
 
-        return self._cipher_suite
+        return cipher
+
+    @staticmethod
+    def _legacy_salt() -> bytes:
+        """The fixed salt that ENC:v1 and bare ENC: values were written with"""
+        app_context = os.environ.get("TB_ID", "tb_default")
+        return hashlib.sha256(f"{app_context}_salt_2024".encode()).digest()[:16]
+
+    def _get_cipher_suite(self) -> Fernet:
+        """Get the cipher for legacy (fixed-salt) values"""
+        return self._cipher_for_salt(self._legacy_salt())
 
     def encrypt_value(self, value: str) -> str:
         """
@@ -137,12 +153,13 @@ class EncryptionService:
             return value
 
         try:
-            cipher_suite = self._get_cipher_suite()
+            cipher_suite = self._cipher_for_salt(self._salt)
             encrypted_bytes = cipher_suite.encrypt(value.encode())
             encrypted_b64 = base64.urlsafe_b64encode(encrypted_bytes).decode()
+            salt_b64 = base64.urlsafe_b64encode(self._salt).decode()
 
-            # Add versioned prefix for future compatibility
-            return f"ENC:v1:{encrypted_b64}"
+            # Versioned prefix; v2 carries the random salt it was keyed with
+            return f"ENC:v2:{salt_b64}:{encrypted_b64}"
 
         except (ValueError, TypeError) as e:
             logger.error(f"Invalid input for encryption: {e}")
@@ -168,15 +185,22 @@ class EncryptionService:
         try:
             # Handle versioned encryption
             parts = encrypted_value.split(":")
-            if len(parts) >= 3 and parts[1] == "v1":
+            if len(parts) == 4 and parts[1] == "v2":
+                salt = base64.urlsafe_b64decode(parts[2].encode())
+                if len(salt) != self.SALT_BYTES:
+                    raise ValueError("Invalid salt length in encrypted value")
+                encrypted_b64 = parts[3]
+                cipher_suite = self._cipher_for_salt(salt)
+            elif len(parts) >= 3 and parts[1] == "v1":
                 encrypted_b64 = ":".join(parts[2:])  # Handle colons in encrypted data
+                cipher_suite = self._get_cipher_suite()
             else:
                 # Legacy format (ENC:data)
                 encrypted_b64 = encrypted_value[4:]
+                cipher_suite = self._get_cipher_suite()
 
             encrypted_bytes = base64.urlsafe_b64decode(encrypted_b64.encode())
 
-            cipher_suite = self._get_cipher_suite()
             decrypted_bytes = cipher_suite.decrypt(encrypted_bytes)
 
             return decrypted_bytes.decode()
@@ -189,6 +213,88 @@ class EncryptionService:
     def is_encrypted(value: str) -> bool:
         """Check if a value is encrypted"""
         return isinstance(value, str) and value.startswith("ENC:")
+
+    @staticmethod
+    def needs_reencryption(value: Any) -> bool:
+        """True for values encrypted with the legacy fixed salt"""
+        return EncryptionService.is_encrypted(value) and not value.startswith(
+            "ENC:v2:"
+        )
+
+    def _reencrypt_legacy_tree(self, node: Any) -> tuple:
+        """Re-encrypt legacy values anywhere in a JSON-like structure.
+
+        Returns (new_node, count). Raises if any legacy value cannot be
+        decrypted, so the caller can abandon the whole migration.
+        """
+        if isinstance(node, dict):
+            count = 0
+            result = {}
+            for key, value in node.items():
+                result[key], n = self._reencrypt_legacy_tree(value)
+                count += n
+            return result, count
+        if isinstance(node, list):
+            count = 0
+            result = []
+            for value in node:
+                new_value, n = self._reencrypt_legacy_tree(value)
+                result.append(new_value)
+                count += n
+            return result, count
+        if self.needs_reencryption(node):
+            return self.encrypt_value(self.decrypt_value(node)), 1
+        return node, 0
+
+    def migrate_legacy_values(self) -> Dict[str, Any]:
+        """Re-encrypt every legacy (fixed-salt) value with a random salt.
+
+        Covers TAK server certificate passwords and every encrypted value
+        in stream plugin configs. All or nothing: if any legacy value
+        cannot be decrypted, nothing is committed and legacy values stay
+        readable. Safe to run repeatedly.
+        """
+        from database import db
+        from models.stream import Stream
+        from models.tak_server import TakServer
+
+        migrated = 0
+        try:
+            for server in TakServer.query.filter(
+                TakServer.cert_password.isnot(None)
+            ).all():
+                if self.needs_reencryption(server.cert_password):
+                    server.cert_password = self.encrypt_value(
+                        self.decrypt_value(server.cert_password)
+                    )
+                    migrated += 1
+
+            for stream in Stream.query.filter(
+                Stream.plugin_config.isnot(None)
+            ).all():
+                if "ENC:" not in stream.plugin_config:
+                    continue
+                config, count = self._reencrypt_legacy_tree(
+                    json.loads(stream.plugin_config)
+                )
+                if count:
+                    stream.plugin_config = json.dumps(config)
+                    migrated += count
+
+            if migrated:
+                db.session.commit()
+                logger.info(
+                    f"Re-encrypted {migrated} legacy value(s) with a random salt"
+                )
+            return {"success": True, "migrated": migrated}
+
+        except Exception as e:
+            db.session.rollback()
+            logger.error(
+                f"Legacy encryption migration failed; no values changed and "
+                f"legacy values remain readable: {e}"
+            )
+            return {"success": False, "migrated": 0, "error": str(e)}
 
     def encrypt_config(
         self, config: Dict[str, Any], sensitive_fields: list

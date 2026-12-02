@@ -861,6 +861,29 @@ def initialize_admin_user_if_needed():
         add_startup_progress(f"Error during admin user bootstrap: {e}")
 
 
+def migrate_legacy_encryption_if_needed():
+    """Re-encrypt values still using the legacy fixed PBKDF2 salt"""
+    try:
+        from services.encryption_service import get_encryption_service
+
+        add_startup_progress("Checking for legacy encrypted values...")
+        with app.app_context():
+            result = get_encryption_service().migrate_legacy_values()
+
+        if not result["success"]:
+            add_startup_progress(
+                "Warning: legacy encrypted values not migrated (still readable)"
+            )
+        elif result["migrated"]:
+            add_startup_progress(
+                f"✓ Re-encrypted {result['migrated']} legacy value(s)"
+            )
+
+    except Exception as e:
+        logger.error(f"Error during legacy encryption migration: {e}")
+        add_startup_progress(f"Error during legacy encryption migration: {e}")
+
+
 def start_active_streams():
     """Start all active streams with enhanced logging and proper error handling."""
     from flask import current_app
@@ -1524,6 +1547,9 @@ def delayed_startup():
             # Initialize admin user if needed
             add_startup_progress("Checking admin user bootstrap...")
             initialize_admin_user_if_needed()
+
+            # Move legacy fixed-salt encrypted values to random salts
+            migrate_legacy_encryption_if_needed()
 
             # Start active streams
             add_startup_progress("Starting active streams...")
