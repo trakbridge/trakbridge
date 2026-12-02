@@ -149,6 +149,28 @@ class TestCreateKey:
         assert body["prefix"].startswith("tb_pat_")
         assert "warning" in body
 
+    def test_json_create_response_is_not_cached(
+        self, client, logged_in_operator
+    ):
+        resp = client.post(
+            "/auth/api-keys/",
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            json={"name": "no-store json", "scopes": ["streams:read"]},
+        )
+        assert resp.status_code == 201
+        assert resp.headers.get("Cache-Control") == "no-store"
+
+    def test_html_reveal_page_is_not_cached(
+        self, client, logged_in_operator
+    ):
+        resp = client.post(
+            "/auth/api-keys/",
+            data={"name": "no-store html", "scopes": ["streams:read"]},
+        )
+        assert resp.status_code == 200
+        assert "tb_pat_" in resp.get_data(as_text=True)
+        assert resp.headers.get("Cache-Control") == "no-store"
+
     def test_created_key_persisted_hashed(
         self, client, logged_in_operator, db_session
     ):
