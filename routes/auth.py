@@ -36,6 +36,7 @@ from flask import (
     flash,
     g,
     jsonify,
+    make_response,
     redirect,
     render_template,
     request,
@@ -865,13 +866,21 @@ def admin_reset_password(user_id):
         logger.info(
             f"Admin {current_user.username} reset password for user {user.username}"
         )
-        flash(
-            f'Password reset for "{user.username}". Temporary password: {temp_password}',
-            "warning",
-        )
-        flash("User must change password on next login", "info")
 
-        return redirect(url_for("auth.admin_user_detail", user_id=user.id))
+        # Render the temporary password once, directly in this response.
+        # It must never be flashed: flash messages live in the session
+        # cookie, which is signed but not encrypted. no-store keeps the
+        # page out of browser and proxy caches.
+        response = make_response(
+            render_template(
+                "auth/admin_password_reset.html",
+                user=user,
+                temp_password=temp_password,
+            )
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return response
 
     except Exception as e:
         from database import db

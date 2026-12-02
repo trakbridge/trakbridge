@@ -15,6 +15,8 @@ Items 1.2, 1.3, and 1.4 land in later commits in this branch; see
 the matching `TestItem12`, `TestItem13`, `TestItem14` classes below.
 """
 
+import pytest
+
 from services.auth.ldap_provider import LDAPAuthProvider
 
 
@@ -270,3 +272,112 @@ class TestItem12OpenRedirect:
         assert "safe_redirect_url" in source, (
             "routes/auth.py must import safe_redirect_url to use it"
         )
+
+
+# =========================================================================
+# 1.3 Temporary password exposed in flash message
+# =========================================================================
+
+
+class TestItem13TempPasswordNotFlashed:
+    """`admin_reset_password` put the generated temporary password into a
+    flash message. Flash messages live in Flask's session, which by
+    default is a signed-but-not-encrypted cookie — the plaintext
+    password ended up base64-readable in the browser cookie jar, and
+    then reappeared on whatever page rendered next (history, shoulder
+    surfing).
+
+    Fix: render a dedicated show-once page directly from the POST
+    (no redirect, no flash), served with `Cache-Control: no-store`,
+    mirroring the API-key-created page.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _disable_csrf(self, app):
+        original = app.config.get("WTF_CSRF_ENABLED", True)
+        app.config["WTF_CSRF_ENABLED"] = False
+        yield
+        app.config["WTF_CSRF_ENABLED"] = original
+
+    @staticmethod
+    def _make_user(db_session, username, role):
+        from models.user import AccountStatus, AuthProvider, User
+
+        user = User(
+            username=username,
+            email=f"{username}@example.com",
+            auth_provider=AuthProvider.LOCAL,
+            role=role,
+            status=AccountStatus.ACTIVE,
+        )
+        user.set_password("Correct-Horse-Battery-9!")
+        db_session.add(user)
+        db_session.commit()
+        return user
+
+    @staticmethod
+    def _login(app, client, user):
+        session = app.auth_manager.create_session(user)
+        with client.session_transaction() as sess:
+            sess["session_id"] = session.session_id
+            sess["user_id"] = user.id
+
+    @pytest.fixture
+    def reset_response(self, app, client, db_session):
+        from models.user import UserRole
+
+        admin = self._make_user(db_session, "admin_item13", UserRole.ADMIN)
+        target = self._make_user(db_session, "target_item13", UserRole.VIEWER)
+        self._login(app, client, admin)
+        resp = client.post(f"/auth/admin/users/{target.id}/reset-password")
+        db_session.refresh(target)
+        return resp, target
+
+    @staticmethod
+    def _extract_temp_password(resp):
+        import re
+
+        match = re.search(
+            r'data-temp-password="([^"]+)"', resp.get_data(as_text=True)
+        )
+        assert match, (
+            "show-once page must expose the password in a "
+            "data-temp-password attribute for the copy button"
+        )
+        return match.group(1)
+
+    def test_renders_show_once_page_not_redirect(self, reset_response):
+        resp, _ = reset_response
+        assert resp.status_code == 200
+
+    def test_displayed_password_is_the_real_one(self, reset_response):
+        resp, target = reset_response
+        temp_password = self._extract_temp_password(resp)
+        assert target.check_password(temp_password)
+        assert target.must_change_password is True
+
+    def test_password_not_in_flash_or_session(self, client, reset_response):
+        resp, _ = reset_response
+        temp_password = self._extract_temp_password(resp)
+        with client.session_transaction() as sess:
+            flashes = sess.get("_flashes", [])
+            assert all(temp_password not in msg for _, msg in flashes)
+            assert temp_password not in repr(dict(sess))
+
+    def test_response_is_not_cached(self, reset_response):
+        resp, _ = reset_response
+        assert "no-store" in resp.headers.get("Cache-Control", "")
+
+    def test_password_not_logged(self, app, client, db_session, caplog):
+        import logging
+
+        from models.user import UserRole
+
+        admin = self._make_user(db_session, "admin_item13_log", UserRole.ADMIN)
+        target = self._make_user(db_session, "target_item13_log", UserRole.VIEWER)
+        self._login(app, client, admin)
+        with caplog.at_level(logging.DEBUG):
+            resp = client.post(f"/auth/admin/users/{target.id}/reset-password")
+        temp_password = self._extract_temp_password(resp)
+        assert temp_password not in caplog.text
+
