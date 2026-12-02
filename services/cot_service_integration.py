@@ -25,13 +25,15 @@ Created: 2025-09-17
 import asyncio
 import logging
 import os
+import re
+import secrets
 import ssl
 import tempfile
 import time
 import yaml
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from defusedxml import ElementTree as DefusedET
 from lxml import etree
 from services.circuit_breaker import CircuitOpenError
 from services.logging_service import get_module_logger
@@ -3177,8 +3179,8 @@ class QueuedCOTService:
             UID string if found, None otherwise
         """
         try:
-            # Parse XML and extract uid attribute
-            root = ET.fromstring(event)
+            # Parse XML and extract uid attribute (entity declarations refused)
+            root = DefusedET.fromstring(event)
             uid = root.get("uid")
             return uid
         except Exception as e:
@@ -3197,7 +3199,7 @@ class QueuedCOTService:
         """
         try:
             # Parse XML and extract time attribute
-            root = ET.fromstring(event)
+            root = DefusedET.fromstring(event)
             time_str = root.get("time")
             if time_str:
                 # Parse ISO format timestamp
@@ -3786,7 +3788,6 @@ class QueuedCOTService:
             - Without location: Status-only (b-t-c-v) - roster presence only
         """
         from services.version import get_version
-        import random
 
         # Check if identity is explicitly enabled
         if not getattr(tak_server, "identity_enabled", False):
@@ -3808,7 +3809,7 @@ class QueuedCOTService:
         )
         if not uid_suffix:
             # Generate random 6-digit suffix, cache it, and persist to the database
-            uid_suffix = str(random.randint(0, 999999)).zfill(6)
+            uid_suffix = str(secrets.randbelow(1_000_000)).zfill(6)
             QueuedCOTService._identity_uid_suffixes[tak_server.id] = uid_suffix
             try:
                 # Try direct assignment first (works for ORM models)
@@ -3831,8 +3832,9 @@ class QueuedCOTService:
             except Exception as e:
                 logger.warning(f"Could not persist UID suffix to database: {e}")
 
-        # Build unique UID
-        uid = f"trakbridge-{tak_server.name}-{uid_suffix}"
+        # Build unique UID from a name reduced to letters, digits and hyphens
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "-", tak_server.name or "").strip("-")
+        uid = f"trakbridge-{safe_name or f'server{tak_server.id}'}-{uid_suffix}"
 
         # Generate timestamps
         now = datetime.now(timezone.utc)
