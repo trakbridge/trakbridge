@@ -285,6 +285,65 @@ def _is_container_shutdown() -> bool:
     return os.getenv("CONTAINER_MANAGED", "").lower() == "true"
 
 
+def talisman_options(
+    environment: str, force_https: bool, session_cookie_secure: bool
+) -> dict:
+    """Build the Talisman settings for an environment.
+
+    Every environment gets the same CSP, frame, referrer and feature
+    policies, so CSP breakage shows up in development. Outside production
+    there is no HTTPS redirect and no HSTS (HSTS would stick to localhost
+    in the browser). The session cookie's Secure flag always follows the
+    app's SESSION_COOKIE_SECURE setting; Talisman's own default would
+    force it on for every request.
+    """
+    is_production = environment == "production"
+
+    # Configure Content Security Policy
+    csp = {
+        "default-src": ["'self'"],
+        "script-src": [
+            "'self'",
+            "'unsafe-inline'",  # Required for inline scripts
+            "https://cdn.jsdelivr.net",  # Bootstrap/Font CDN
+            "https://unpkg.com",  # Leaflet maps CDN
+        ],
+        "style-src": [
+            "'self'",
+            "'unsafe-inline'",  # Required for inline styles
+            "https://cdn.jsdelivr.net",
+            "https://fonts.googleapis.com",
+            "https://unpkg.com",  # Leaflet maps CDN
+        ],
+        "img-src": ["'self'", "data:", "https:"],
+        "font-src": [
+            "'self'",
+            "https://cdn.jsdelivr.net",
+            "https://fonts.gstatic.com",
+        ],
+        "connect-src": [
+            "'self'",
+            "https://unpkg.com",
+        ],  # unpkg for Leaflet source maps
+        "frame-ancestors": ["'none'"],  # Prevent clickjacking
+    }
+
+    return {
+        "force_https": force_https if is_production else False,
+        "strict_transport_security": is_production,
+        "strict_transport_security_preload": is_production,
+        "session_cookie_secure": session_cookie_secure,
+        "content_security_policy": csp,
+        "frame_options": "DENY",
+        "referrer_policy": "strict-origin-when-cross-origin",
+        "feature_policy": {
+            "geolocation": "'none'",
+            "microphone": "'none'",
+            "camera": "'none'",
+        },
+    }
+
+
 def create_app(config_name=None):
     global _stream_manager_ref
 
@@ -386,84 +445,48 @@ def create_app(config_name=None):
             "exempted below and tb_pat_ bearer requests bypass CSRF"
         )
 
-        # Add security headers (production only)
-        if config_instance.environment == "production":
-            try:
-                from flask_talisman import Talisman
-            except ImportError:
-                logger.warning(
-                    "flask-talisman not installed. Security headers disabled. "
-                    "Install with: pip install flask-talisman"
-                )
-                Talisman = None
+        # Add security headers in every environment; talisman_options
+        # relaxes HTTPS redirects and HSTS outside production
+        try:
+            from flask_talisman import Talisman
+        except ImportError:
+            logger.warning(
+                "flask-talisman not installed. Security headers disabled. "
+                "Install with: pip install flask-talisman"
+            )
+            Talisman = None
 
-            if Talisman:
-                # Configure Content Security Policy
-                csp = {
-                    "default-src": ["'self'"],
-                    "script-src": [
-                        "'self'",
-                        "'unsafe-inline'",  # Required for inline scripts
-                        "https://cdn.jsdelivr.net",  # Bootstrap/Font CDN
-                        "https://unpkg.com",  # Leaflet maps CDN
-                    ],
-                    "style-src": [
-                        "'self'",
-                        "'unsafe-inline'",  # Required for inline styles
-                        "https://cdn.jsdelivr.net",
-                        "https://fonts.googleapis.com",
-                        "https://unpkg.com",  # Leaflet maps CDN
-                    ],
-                    "img-src": ["'self'", "data:", "https:"],
-                    "font-src": [
-                        "'self'",
-                        "https://cdn.jsdelivr.net",
-                        "https://fonts.gstatic.com",
-                    ],
-                    "connect-src": [
-                        "'self'",
-                        "https://unpkg.com",
-                    ],  # unpkg for Leaflet source maps
-                    "frame-ancestors": ["'none'"],  # Prevent clickjacking
-                }
+        if Talisman:
+            is_production = config_instance.environment == "production"
 
-                # Determine if we should force HTTPS:
-                # - If behind reverse proxy (nginx), it handles SSL termination
-                # - User can explicitly disable via FORCE_HTTPS=false
-                force_https_config = getattr(config_instance, "FORCE_HTTPS", True)
-                force_https = force_https_config and not proxy_trusted
+            # Determine if we should force HTTPS:
+            # - If behind reverse proxy (nginx), it handles SSL termination
+            # - User can explicitly disable via FORCE_HTTPS=false
+            force_https_config = getattr(config_instance, "FORCE_HTTPS", True)
+            force_https = force_https_config and not proxy_trusted
 
-                Talisman(
-                    app,
-                    force_https=force_https,
-                    strict_transport_security=True,
-                    strict_transport_security_preload=True,
-                    content_security_policy=csp,
-                    frame_options="DENY",
-                    referrer_policy="strict-origin-when-cross-origin",
-                    feature_policy={
-                        "geolocation": "'none'",
-                        "microphone": "'none'",
-                        "camera": "'none'",
-                    },
-                )
+            options = talisman_options(
+                config_instance.environment,
+                force_https=force_https,
+                session_cookie_secure=app.config["SESSION_COOKIE_SECURE"],
+            )
+            Talisman(app, **options)
 
-                if not force_https:
-                    if not force_https_config:
-                        logger.warning(
-                            "HTTPS forcing disabled by FORCE_HTTPS=false. "
-                            "This is NOT recommended for public deployments!"
-                        )
-                    elif proxy_trusted:
-                        logger.info(
-                            "HTTPS forcing disabled - reverse proxy handles SSL"
-                        )
-                logger.info(
-                    f"Security headers enabled (Talisman, force_https={force_https})"
-                )
-        else:
+            if is_production and not force_https:
+                if not force_https_config:
+                    logger.warning(
+                        "HTTPS forcing disabled by FORCE_HTTPS=false. "
+                        "This is NOT recommended for public deployments!"
+                    )
+                elif proxy_trusted:
+                    logger.info(
+                        "HTTPS forcing disabled - reverse proxy handles SSL"
+                    )
             logger.info(
-                f"Security headers disabled in {config_instance.environment} environment"
+                f"Security headers enabled (Talisman, "
+                f"environment={config_instance.environment}, "
+                f"force_https={options['force_https']}, "
+                f"hsts={options['strict_transport_security']})"
             )
 
     except Exception as db_init_error:
