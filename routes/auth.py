@@ -934,9 +934,35 @@ def force_password_change():
             flash("New passwords do not match", "error")
             return render_template("auth/force_password_change.html", user=user)
 
-        # Verify current password
-        if not user.check_password(current_password):
+        # Verify current password; failures share the login lockout
+        auth_manager = get_auth_manager()
+        result = auth_manager.verify_password_for_change(user, current_password)
+        if result == AuthenticationResult.USER_LOCKED:
+            session.pop("password_change_user_id", None)
+            flash(
+                "Too many failed attempts. Please try again later.", "error"
+            )
+            return redirect(url_for("auth.login"))
+        if result != AuthenticationResult.SUCCESS:
             flash("Current password is incorrect", "error")
+            return render_template("auth/force_password_change.html", user=user)
+
+        if new_password == current_password:
+            flash("New password must be different from the current one", "error")
+            return render_template("auth/force_password_change.html", user=user)
+
+        # Apply the same password policy as /auth/change-password
+        local_provider = auth_manager.providers.get(AuthProvider.LOCAL)
+        if not local_provider:
+            flash("Local authentication is not available", "error")
+            return render_template("auth/force_password_change.html", user=user)
+        violations = local_provider.validate_password(new_password)
+        if violations:
+            flash(
+                "New password does not meet the password policy: "
+                + "; ".join(violations),
+                "error",
+            )
             return render_template("auth/force_password_change.html", user=user)
 
         # Change password and clear any forced-change flag

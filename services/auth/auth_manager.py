@@ -705,6 +705,49 @@ class AuthenticationManager:
             pass
         return "unknown"
 
+    def verify_password_for_change(
+        self, user: User, password: str
+    ) -> AuthenticationResult:
+        """Verify a user's current password during a password change.
+
+        Shares the login lockout: failures count towards the same per-user
+        and per-IP limits, increment the account's failed-login count, and
+        are audit-logged.
+
+        Returns SUCCESS, INVALID_CREDENTIALS, or USER_LOCKED once the
+        lockout applies (including on the attempt that reaches it).
+        """
+        self._cleanup_login_attempts()
+        client_ip = self._get_client_ip()
+
+        if user.is_locked() or self._is_rate_limited(user.username, client_ip):
+            self._log_authentication_event(
+                user.username, AuthProvider.LOCAL, False,
+                "forced password change refused: account locked out",
+            )
+            return AuthenticationResult.USER_LOCKED
+
+        if user.check_password(password):
+            return AuthenticationResult.SUCCESS
+
+        self._record_failed_attempt(user.username, client_ip)
+        user.increment_failed_login(self.max_login_attempts)
+        try:
+            from database import db
+
+            db.session.commit()
+        except Exception as e:
+            logger.error(f"Failed to update user failed login count: {e}")
+
+        self._log_authentication_event(
+            user.username, AuthProvider.LOCAL, False,
+            "forced password change: current password incorrect",
+        )
+
+        if user.is_locked() or self._is_rate_limited(user.username, client_ip):
+            return AuthenticationResult.USER_LOCKED
+        return AuthenticationResult.INVALID_CREDENTIALS
+
     def _is_rate_limited(self, username: str, ip_address: str) -> bool:
         """Check if user/IP is rate limited"""
         now = time.time()
