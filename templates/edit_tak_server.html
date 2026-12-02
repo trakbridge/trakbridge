@@ -140,10 +140,10 @@
                                 </div>
                             </div>
 
-                            {% if server.cert_p12_data %}
+                            {% if server.cert_p12 %}
                             <div class="alert alert-info mb-3">
                                 <h6><i class="fas fa-certificate"></i> Current Certificate</h6>
-                                <p class="mb-0">A P12 certificate is currently configured for this server.</p>
+                                <p class="mb-0">A P12 certificate{% if server.cert_p12_filename %} (<strong>{{ server.cert_p12_filename }}</strong>){% endif %} is currently configured for this server.</p>
                                 <small class="text-muted">Upload a new certificate below to replace the current one.</small>
                             </div>
                             {% endif %}

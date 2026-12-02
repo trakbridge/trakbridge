@@ -203,7 +203,7 @@
                             <span class="input-group-text">
                                 <i class="fas fa-file-certificate"></i>
                             </span>
-                            <input type="text" class="form-control" value="{{ server.p12_filename or 'client.p12' }}" readonly>
+                            <input type="text" class="form-control" value="{{ server.cert_p12_filename or 'client.p12' }}" readonly>
                             <span class="input-group-text bg-success">
                                 <i class="fas fa-check"></i>
                             </span>
@@ -216,9 +216,9 @@
                             <span class="input-group-text">
                                 <i class="fas fa-key"></i>
                             </span>
-                            <input type="password" class="form-control" value="{% if server.p12_password %}••••••••{% endif %}" readonly>
-                            <span class="input-group-text bg-{% if server.p12_password %}success{% else %}secondary{% endif %}">
-                                <i class="fas fa-{% if server.p12_password %}lock{% else %}unlock{% endif %}"></i>
+                            <input type="password" class="form-control" value="{% if server.has_cert_password() %}••••••••{% endif %}" readonly>
+                            <span class="input-group-text bg-{% if server.has_cert_password() %}success{% else %}secondary{% endif %}">
+                                <i class="fas fa-{% if server.has_cert_password() %}lock{% else %}unlock{% endif %}"></i>
                             </span>
                         </div>
                     </div>
@@ -401,9 +401,9 @@
 PYTAK_TLS_DONT_VERIFY={{ 'true' if not server.verify_ssl else 'false' }}{% if server.cert_pem %}
 PYTAK_TLS_CLIENT_CERT=[path-to-cert.pem]{% endif %}{% if server.cert_key %}
 PYTAK_TLS_CLIENT_KEY=[path-to-key.pem]{% endif %}{% if server.client_password %}
-PYTAK_TLS_CLIENT_PASSWORD={{ server.client_password }}{% endif %}{% if server.p12_cert %}
-PYTAK_TLS_CLIENT_P12=[path-to-cert.p12]{% endif %}{% if server.p12_password %}
-PYTAK_TLS_CLIENT_P12_PASSWORD={{ server.p12_password }}{% endif %}</code></pre>
+PYTAK_TLS_CLIENT_PASSWORD=[key-password]{% endif %}{% if server.cert_p12 %}
+PYTAK_TLS_CLIENT_P12=[path-to-cert.p12]{% endif %}{% if server.cert_p12 and server.has_cert_password() %}
+PYTAK_TLS_CLIENT_P12_PASSWORD=[p12-password]{% endif %}</code></pre>
                 </div>
                 <div class="row mt-3">
                     <div class="col-md-6">
