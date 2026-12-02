@@ -2181,10 +2181,14 @@ class QueuedCOTService:
             timings["config"] = time.monotonic() - phase
 
             phase = time.monotonic()
-            test_connection = await asyncio.wait_for(
-                pytak.protocol_factory(test_config),
-                timeout=5.0,  # Short timeout for health check
-            )
+            try:
+                test_connection = await asyncio.wait_for(
+                    pytak.protocol_factory(test_config),
+                    timeout=5.0,  # Short timeout for health check
+                )
+            finally:
+                # pytak has loaded the cert/key into its SSL context by now
+                QueuedCOTService._cleanup_pytak_config_files(test_config)
             timings["connect"] = time.monotonic() - phase
 
             # Clean up test connection — best effort only. The health
@@ -2254,10 +2258,14 @@ class QueuedCOTService:
             )
 
             # Add timeout to prevent hanging
-            connection_result = await asyncio.wait_for(
-                pytak.protocol_factory(config),
-                timeout=30.0,  # 30 second timeout
-            )
+            try:
+                connection_result = await asyncio.wait_for(
+                    pytak.protocol_factory(config),
+                    timeout=30.0,  # 30 second timeout
+                )
+            finally:
+                # pytak has loaded the cert/key into its SSL context by now
+                QueuedCOTService._cleanup_pytak_config_files(config)
             return connection_result
 
         try:
@@ -2339,9 +2347,11 @@ class QueuedCOTService:
                         ca_fd, ca_path = tempfile.mkstemp(
                             suffix=".pem", prefix="tak_ca_"
                         )
+                        # Record the path before writing so callers can
+                        # clean it up even if the write fails.
+                        config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
                         with os.fdopen(ca_fd, "wb") as ca_file:
                             ca_file.write(ca_pem)
-                        config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
                     else:
                         logger.warning(
                             f"P12 for TAK server '{tak_server.name}' does not "
@@ -3986,6 +3996,7 @@ class QueuedCOTService:
         writer = None
         cert_path = None
         key_path = None
+        ca_path = None
 
         try:
             ssl_context = None
@@ -4070,6 +4081,8 @@ class QueuedCOTService:
                 QueuedCOTService._cleanup_temp_files(cert_path)
             if key_path:
                 QueuedCOTService._cleanup_temp_files(key_path)
+            if ca_path:
+                QueuedCOTService._cleanup_temp_files(ca_path)
 
     @staticmethod
     def _create_ssl_context(tak_server):
@@ -4145,6 +4158,23 @@ class QueuedCOTService:
                 )
             logger.error(f"Error creating temporary Certificate Files: {e}")
             raise
+
+    @staticmethod
+    def _cleanup_pytak_config_files(config) -> None:
+        """Delete the cert/key/CA temp files a pytak config points to.
+
+        ``_create_pytak_config`` writes these from the TAK server's P12
+        (the key unencrypted). pytak reads them once, inside
+        ``protocol_factory``, so they must be removed as soon as that
+        call returns or raises.
+        """
+        if not config:
+            return
+        QueuedCOTService._cleanup_temp_files(
+            config.get("PYTAK_TLS_CLIENT_CERT"),
+            config.get("PYTAK_TLS_CLIENT_KEY"),
+            config.get("PYTAK_TLS_CLIENT_CAFILE"),
+        )
 
     @staticmethod
     def _cleanup_temp_files(*file_paths):
