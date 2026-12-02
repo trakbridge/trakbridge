@@ -343,7 +343,10 @@ class TestItem13TempPasswordNotFlashed:
             "show-once page must expose the password in a "
             "data-temp-password attribute for the copy button"
         )
-        return match.group(1)
+        # Decode HTML entities the way the browser does for the input
+        import html
+
+        return html.unescape(match.group(1))
 
     def test_renders_show_once_page_not_redirect(self, reset_response):
         resp, _ = reset_response
@@ -354,6 +357,28 @@ class TestItem13TempPasswordNotFlashed:
         temp_password = self._extract_temp_password(resp)
         assert target.check_password(temp_password)
         assert target.must_change_password is True
+
+    def test_password_with_html_special_chars_round_trips(
+        self, app, client, db_session, monkeypatch
+    ):
+        """The temp-password alphabet includes `&`, which Jinja escapes
+        to `&amp;` in the page. What the admin copies must still be the
+        real password."""
+        import secrets
+
+        from models.user import UserRole
+
+        monkeypatch.setattr(secrets, "choice", lambda alphabet: "&")
+        admin = self._make_user(db_session, "admin_item13_amp", UserRole.ADMIN)
+        target = self._make_user(db_session, "target_item13_amp", UserRole.VIEWER)
+        self._login(app, client, admin)
+        resp = client.post(f"/auth/admin/users/{target.id}/reset-password")
+        monkeypatch.undo()
+        db_session.refresh(target)
+
+        temp_password = self._extract_temp_password(resp)
+        assert temp_password == "&" * 12
+        assert target.check_password(temp_password)
 
     def test_password_not_in_flash_or_session(self, client, reset_response):
         resp, _ = reset_response

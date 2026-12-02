@@ -3,6 +3,7 @@ ABOUTME: End-to-end test of the admin password reset flow with CSRF enabled
 ABOUTME: Admin resets a user, sees the password once, user must change it
 """
 
+import html
 import re
 
 import pytest
@@ -79,7 +80,8 @@ class TestAdminPasswordResetFlow:
             r'data-temp-password="([^"]+)"', reset.get_data(as_text=True)
         )
         assert match
-        temp_password = match.group(1)
+        # Decode HTML entities (`&` is in the alphabet) as a browser would
+        temp_password = html.unescape(match.group(1))
 
         # The next page the admin sees must not repeat the password
         _fresh_request()
