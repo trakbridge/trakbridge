@@ -45,6 +45,7 @@ class TakServerDTO:
     cert_p12: Optional[str] = None
     cert_password: Optional[str] = None
     has_cert_password: bool = False
+    ca_cert: Optional[bytes] = None  # Uploaded CA certificate(s), PEM
 
     # Bidirectional communication control
     enable_rx: bool = True  # Enable receiving CoT from TAK server
@@ -83,6 +84,7 @@ class TakServerDTO:
             cert_p12=getattr(tak_server, "cert_p12", None),
             cert_password=cert_password,
             has_cert_password=getattr(tak_server, "has_cert_password", False),
+            ca_cert=getattr(tak_server, "ca_cert", None),
             enable_rx=getattr(tak_server, "enable_rx", True),
             identity_enabled=getattr(tak_server, "identity_enabled", False),
             identity_callsign=getattr(tak_server, "identity_callsign", None),

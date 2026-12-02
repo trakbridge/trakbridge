@@ -42,6 +42,7 @@ from models.tak_server import TakServer
 
 # Authentication imports
 from services.auth import operator_required, require_auth, require_permission
+from services.cert_utils import read_ca_upload, validate_ca_upload
 
 # Module-level logger
 from services.logging_service import get_module_logger
@@ -50,6 +51,37 @@ from services.tak_servers_service import TakServerService
 logger = get_module_logger(__name__)
 
 bp = Blueprint("tak_servers", __name__)
+
+
+def _ca_cert_from_request(data, server=None):
+    """Resolve the CA certificate a create/edit request asks for.
+
+    Returns (ca_pem, ca_filename). Keeps the server's current CA when the
+    request neither uploads a new one nor asks to remove it. Uploads are
+    validated and normalised to PEM; raises ValueError if invalid.
+    """
+    ca_pem = server.ca_cert if server else None
+    ca_filename = server.ca_cert_filename if server else None
+
+    if request.is_json:
+        if data.get("ca_cert_base64"):
+            try:
+                raw = base64.b64decode(data["ca_cert_base64"], validate=True)
+            except Exception:
+                raise ValueError("Invalid CA certificate data")
+            ca_pem, ca_filename = validate_ca_upload(
+                raw, data.get("ca_cert_filename", "ca.pem")
+            )
+        elif data.get("remove_ca_cert"):
+            ca_pem, ca_filename = None, None
+    else:
+        ca_file = request.files.get("ca_cert_file")
+        if ca_file and ca_file.filename:
+            ca_pem, ca_filename = read_ca_upload(ca_file)
+        if data.get("remove_ca_cert") == "on":
+            ca_pem, ca_filename = None, None
+
+    return ca_pem, ca_filename
 
 
 @bp.route("/validate-certificate", methods=["POST"])
@@ -248,6 +280,8 @@ def create_tak_server():
                     f"Certificate validation failed: {validation_result['error']}"
                 )
 
+        ca_pem, ca_filename = _ca_cert_from_request(data)
+
         # Log the data being inserted
         logger.info(
             f"Creating TAK server: {data.get('name')} at {data.get('host')}:{data.get('port')}"
@@ -264,6 +298,8 @@ def create_tak_server():
             protocol=data.get("protocol", "tls"),
             cert_p12=cert_p12_data,
             cert_p12_filename=cert_filename,
+            ca_cert=ca_pem,
+            ca_cert_filename=ca_filename,
             verify_ssl=verify_ssl,
             tls_version=data.get("tls_version", "1.3"),
             enable_rx=enable_rx,
@@ -434,12 +470,16 @@ def edit_tak_server(server_id):
                     f"Certificate validation failed: {validation_result['error']}"
                 )
 
+        ca_pem, ca_filename = _ca_cert_from_request(data, server)
+
         server.name = data["name"]
         server.host = data["host"]
         server.port = data["port"]
         server.protocol = data.get("protocol", "tls")
         server.cert_p12 = cert_p12_data
         server.cert_p12_filename = cert_filename
+        server.ca_cert = ca_pem
+        server.ca_cert_filename = ca_filename
         server.verify_ssl = verify_ssl
         server.tls_version = data.get("tls_version", "1.3")
         server.enable_rx = enable_rx
@@ -598,14 +638,22 @@ def test_tak_server_config():
         # Handle certificate data if provided
         if "cert_p12" in data and data["cert_p12"]:
             # Decode base64 certificate data
-            import base64
-
             cert_data = base64.b64decode(data["cert_p12"])
             temp_server.cert_p12 = cert_data
 
             # Handle certificate password if provided
             if "cert_password" in data and data["cert_password"]:
                 temp_server.set_cert_password(data["cert_password"])
+
+        # Handle CA certificate if provided
+        if data.get("ca_cert"):
+            try:
+                raw_ca = base64.b64decode(data["ca_cert"], validate=True)
+                temp_server.ca_cert, _ = validate_ca_upload(
+                    raw_ca, data.get("ca_cert_filename", "ca.pem")
+                )
+            except ValueError as e:
+                return jsonify({"success": False, "error": str(e)}), 400
 
         # Test the connection using the existing service
         from services.tak_servers_service import TakServerService

@@ -2524,10 +2524,13 @@ class QueuedCOTService:
                 "pytak", "PYTAK_TLS_DONT_VERIFY", str(not tak_server.verify_ssl).lower()
             )
 
+            # Trust anchors: the uploaded CA plus any CA chain in the P12
+            trusted_ca_parts = [getattr(tak_server, "ca_cert", None)]
+
             # Handle P12 certificate if available
             if tak_server.cert_p12 and len(tak_server.cert_p12) > 0:
                 try:
-                    cert_pem, key_pem, ca_pem = (
+                    cert_pem, key_pem, p12_ca_pem = (
                         QueuedCOTService._extract_p12_certificate(
                             tak_server.cert_p12, tak_server.get_cert_password()
                         )
@@ -2539,20 +2542,24 @@ class QueuedCOTService:
                     QueuedCOTService._track_temp_file(config, key_path)
                     config.set("pytak", "PYTAK_TLS_CLIENT_CERT", cert_path)
                     config.set("pytak", "PYTAK_TLS_CLIENT_KEY", key_path)
-
-                    # Set CA certificate chain for SSL verification if present in the P12
-                    if ca_pem:
-                        ca_fd, ca_path = tempfile.mkstemp(
-                            suffix=".pem", prefix="tak_ca_"
-                        )
-                        # Record the path before writing so callers can
-                        # clean it up even if the write fails.
-                        QueuedCOTService._track_temp_file(config, ca_path)
-                        config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
-                        with os.fdopen(ca_fd, "wb") as ca_file:
-                            ca_file.write(ca_pem)
+                    trusted_ca_parts.append(p12_ca_pem)
                 except Exception as e:
                     logger.error(f"Failed to configure P12 certificate: {e}")
+
+            ca_pem = b"".join(part for part in trusted_ca_parts if part)
+            if ca_pem:
+                try:
+                    ca_fd, ca_path = tempfile.mkstemp(
+                        suffix=".pem", prefix="tak_ca_"
+                    )
+                    # Record the path before writing so callers can
+                    # clean it up even if the write fails.
+                    QueuedCOTService._track_temp_file(config, ca_path)
+                    config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
+                    with os.fdopen(ca_fd, "wb") as ca_file:
+                        ca_file.write(ca_pem)
+                except Exception as e:
+                    logger.error(f"Failed to write CA certificate file: {e}")
 
             # pytak's SSL context trusts nothing beyond the CA file it is
             # given, so without a configured CA fall back to the system
@@ -4217,6 +4224,13 @@ class QueuedCOTService:
             ssl_context = None
             if tak_server.protocol.lower() in ["tls", "ssl"]:
                 ssl_context = QueuedCOTService._create_ssl_context(tak_server)
+
+                # Trust the uploaded CA in addition to the system store
+                uploaded_ca = getattr(tak_server, "ca_cert", None)
+                if uploaded_ca:
+                    ssl_context.load_verify_locations(
+                        cadata=uploaded_ca.decode("ascii")
+                    )
 
                 if tak_server.cert_p12 and len(tak_server.cert_p12) > 0:
                     try:

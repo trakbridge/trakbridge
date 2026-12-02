@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import certifi
 import pytest
 
 from services.tak_servers_service import TakServerConnectionTester, TakServerService
@@ -303,6 +304,7 @@ class TestPrepareCertificate:
         server.get_cert_password.return_value = password
         server.verify_ssl = verify_ssl
         server.name = name
+        server.ca_cert = None  # No uploaded CA certificate
         return server
 
     @pytest.mark.asyncio
@@ -617,8 +619,9 @@ class TestPytakConnectionWarnings:
     @pytest.mark.asyncio
     @patch("services.tak_servers_service.TakServerConnectionTester.test_connection_with_timeout")
     @patch("services.tak_servers_service.TakServerConnectionTester.prepare_certificate")
-    async def test_no_cafile_when_ca_not_available(self, mock_prepare, mock_test_conn):
-        """Test that PYTAK_TLS_CLIENT_CAFILE is not set when no CA cert."""
+    async def test_system_bundle_when_ca_not_available(self, mock_prepare, mock_test_conn):
+        """Without a CA cert, verify against the system (certifi) bundle:
+        pytak would otherwise trust nothing at all."""
         mock_prepare.return_value = {
             "cert_path": "/tmp/cert.pem",
             "key_path": "/tmp/key.pem",
@@ -632,4 +635,4 @@ class TestPytakConnectionWarnings:
 
         call_args = mock_test_conn.call_args
         config_section = call_args[0][0] if call_args[0] else call_args[1]["config"]
-        assert config_section.get("PYTAK_TLS_CLIENT_CAFILE") is None
+        assert config_section.get("PYTAK_TLS_CLIENT_CAFILE") == certifi.where()

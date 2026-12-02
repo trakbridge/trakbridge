@@ -270,6 +270,23 @@
                     </div>
                 </div>
                 {% endif %}
+
+                {% if server.ca_cert_filename %}
+                <div class="row g-3 mt-1">
+                    <div class="col-md-6">
+                        <label class="form-label">CA Certificate</label>
+                        <div class="input-group">
+                            <span class="input-group-text">
+                                <i class="fas fa-shield-alt"></i>
+                            </span>
+                            <input type="text" class="form-control" value="{{ server.ca_cert_filename }}" readonly>
+                            <span class="input-group-text bg-success">
+                                <i class="fas fa-check"></i>
+                            </span>
+                        </div>
+                    </div>
+                </div>
+                {% endif %}
             </div>
         </div>
     </div>
