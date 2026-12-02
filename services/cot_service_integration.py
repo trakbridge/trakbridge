@@ -44,6 +44,24 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 
 
+class _StreamRoute:
+    """
+    Plain-value snapshot of a stream that receives CoT from a TAK server.
+
+    Cached per TAK server so the RX path does not query the database for
+    every received message. Holds no ORM state, so it is safe to keep
+    across app contexts and sessions.
+    """
+
+    __slots__ = ("id", "name", "plugin_type", "is_active")
+
+    def __init__(self, id: int, name: str, plugin_type: str, is_active: bool):
+        self.id = id
+        self.name = name
+        self.plugin_type = plugin_type
+        self.is_active = is_active
+
+
 class _TxSummary:
     """
     Rolling per-TAK-server TX stats at two cadences.
@@ -215,6 +233,22 @@ logger = get_module_logger(__name__)
 # per-phase breakdown (db/config/connect/cleanup) for field diagnosis.
 SLOW_PROBE_WARN_SECONDS = 5.0
 
+# RX routing: CoT received from a TAK server is routed to output plugins
+# by a fixed pool of workers per connection, fed by a bounded buffer.
+# When the buffer is full the oldest waiting message is dropped (newest
+# positions matter most) and counted.
+RX_ROUTING_WORKERS = 8
+RX_ROUTING_BUFFER_SIZE = 1000
+# On a clean connection close, how long buffered messages may take to
+# finish routing before the pool is stopped.
+RX_ROUTING_DRAIN_SECONDS = 5.0
+# Minimum spacing between "dropped messages" warnings per connection.
+RX_DROP_WARN_INTERVAL_SECONDS = 60.0
+
+# Streams routed for each TAK server are cached for this long. Stream
+# create/update/delete also clears the cache via invalidate_plugin_cache.
+STREAM_ROUTE_CACHE_TTL_SECONDS = 10.0
+
 
 class QueuedCOTService:
     """
@@ -277,6 +311,19 @@ class QueuedCOTService:
 
         # Cache for output plugin instances (persistent connections)
         self._output_plugin_cache: Dict[int, Any] = {}  # stream_id -> plugin_instance
+
+        # tak_server_id -> (fetched_at monotonic, streams routed for it).
+        # Cleared by invalidate_plugin_cache; entries expire after
+        # STREAM_ROUTE_CACHE_TTL_SECONDS.
+        self._stream_route_cache: Dict[int, Tuple[float, List[_StreamRoute]]] = {}
+
+        # Serialises first-time plugin creation per stream, so concurrent
+        # RX routing workers do not each build and start their own instance.
+        self._plugin_init_locks: Dict[int, asyncio.Lock] = {}
+
+        # tak_server_id -> received CoT messages dropped because the RX
+        # routing buffer was full (oldest dropped first).
+        self._rx_dropped: Dict[int, int] = {}
 
         # In-memory stats tracking for output plugins (periodically flushed to DB)
         self._output_stats: Dict[int, int] = {}  # stream_id -> message_count
@@ -1705,6 +1752,37 @@ class QueuedCOTService:
         """
         logger.info(f"RX worker started for TAK server {tak_server_id}")
 
+        # Bounded routing pool for this connection (cleanup_spec 2.4)
+        routing_queue: asyncio.Queue = asyncio.Queue(
+            maxsize=RX_ROUTING_BUFFER_SIZE
+        )
+        routing_workers = [
+            asyncio.create_task(
+                self._rx_routing_worker(tak_server_id, routing_queue),
+                name=f"rx-route-{tak_server_id}-{n}",
+            )
+            for n in range(RX_ROUTING_WORKERS)
+        ]
+        drop_window = {"count": 0, "last_warned": 0.0}
+        cancelled = False
+
+        try:
+            await self._rx_read_loop(
+                tak_server_id, reader, routing_queue, drop_window
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            await self._stop_rx_routing_pool(
+                tak_server_id, routing_queue, routing_workers, drain=not cancelled
+            )
+            logger.info(f"RX worker stopped for TAK server {tak_server_id}")
+
+    async def _rx_read_loop(
+        self, tak_server_id: int, reader, routing_queue, drop_window
+    ):
+        """Read CoT from the TAK server and hand each message to the pool."""
         buffer = b""
         MAX_BUFFER_SIZE = 1024 * 1024  # 1MB limit
 
@@ -1746,15 +1824,16 @@ class QueuedCOTService:
                         logger.warning("Dropped malicious-looking CoT message")
                         continue
 
-                    # Fire and forget - don't block reading
-                    asyncio.create_task(
-                        self._route_cot_to_plugins(cot_xml, tak_server_id)
+                    # Hand off to the routing pool; never blocks reading
+                    self._enqueue_for_routing(
+                        tak_server_id, routing_queue, cot_xml, drop_window
                     )
 
             except asyncio.TimeoutError:
                 continue  # Keep alive
             except asyncio.CancelledError:
-                break
+                # Let _rx_worker stop the routing pool without draining
+                raise
             except ssl.SSLError as e:
                 consecutive_errors += 1
                 logger.error(
@@ -1783,7 +1862,70 @@ class QueuedCOTService:
                     backoff_delay * RX_BACKOFF_MULTIPLIER, RX_BACKOFF_MAX
                 )
 
-        logger.info(f"RX worker stopped for TAK server {tak_server_id}")
+
+    def _enqueue_for_routing(
+        self, tak_server_id: int, routing_queue, cot_xml: bytes, drop_window
+    ) -> None:
+        """Buffer a received message for the routing pool.
+
+        When the buffer is full the oldest waiting message is discarded:
+        for live positions the newest data matters most. Drops are
+        counted per TAK server and reported in a rate-limited warning.
+        """
+        if routing_queue.full():
+            try:
+                routing_queue.get_nowait()
+                routing_queue.task_done()
+            except asyncio.QueueEmpty:
+                pass
+            self._rx_dropped[tak_server_id] = (
+                self._rx_dropped.get(tak_server_id, 0) + 1
+            )
+            drop_window["count"] += 1
+            now = time.monotonic()
+            if now - drop_window["last_warned"] >= RX_DROP_WARN_INTERVAL_SECONDS:
+                logger.warning(
+                    f"RX routing for TAK server {tak_server_id} is saturated: "
+                    f"dropped {drop_window['count']} oldest message(s) "
+                    f"(total {self._rx_dropped[tak_server_id]})"
+                )
+                drop_window["count"] = 0
+                drop_window["last_warned"] = now
+        routing_queue.put_nowait(cot_xml)
+
+    async def _rx_routing_worker(self, tak_server_id: int, routing_queue):
+        """One of RX_ROUTING_WORKERS tasks routing buffered CoT to plugins."""
+        while True:
+            cot_xml = await routing_queue.get()
+            try:
+                await self._route_cot_to_plugins(cot_xml, tak_server_id)
+            except Exception as e:
+                logger.error(
+                    f"Error routing CoT from TAK server {tak_server_id}: {e}"
+                )
+            finally:
+                routing_queue.task_done()
+
+    async def _stop_rx_routing_pool(
+        self, tak_server_id: int, routing_queue, workers, drain: bool
+    ) -> None:
+        """Stop the routing pool, first letting buffered messages finish
+        (up to RX_ROUTING_DRAIN_SECONDS) unless the RX worker was cancelled.
+        """
+        if drain:
+            try:
+                await asyncio.wait_for(
+                    routing_queue.join(), timeout=RX_ROUTING_DRAIN_SECONDS
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"RX routing for TAK server {tak_server_id} did not drain "
+                    f"within {RX_ROUTING_DRAIN_SECONDS}s; "
+                    f"discarding {routing_queue.qsize()} buffered message(s)"
+                )
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
 
     def _extract_cot_messages(self, buffer: bytes) -> Tuple[List[bytes], bytes]:
         """
@@ -1838,6 +1980,98 @@ class QueuedCOTService:
 
         return False
 
+    async def _get_stream_routes(self, tak_server_id: int) -> List[_StreamRoute]:
+        """Streams that receive CoT from this TAK server, cached briefly.
+
+        Served from ``_stream_route_cache`` when fresh; otherwise loaded
+        off the event loop. ``invalidate_plugin_cache`` clears the cache
+        whenever a stream changes.
+        """
+        cached = self._stream_route_cache.get(tak_server_id)
+        now = time.monotonic()
+        if cached and now - cached[0] < STREAM_ROUTE_CACHE_TTL_SECONDS:
+            return cached[1]
+
+        routes = await asyncio.get_running_loop().run_in_executor(
+            None, QueuedCOTService._load_stream_routes, tak_server_id
+        )
+        self._stream_route_cache[tak_server_id] = (time.monotonic(), routes)
+        return routes
+
+    @staticmethod
+    def _load_stream_routes(tak_server_id: int) -> List[_StreamRoute]:
+        """Query the streams for a TAK server (runs in an executor thread)."""
+        from models.stream import Stream
+        from sqlalchemy import or_
+        import app as flask_app
+
+        with flask_app.app.app_context():
+            # Match streams via either the legacy single-server FK or the
+            # stream_tak_servers junction table (2.0.0 many-to-many). Without
+            # the junction-side clause, multi-server streams drop every event
+            # from any TAK server that isn't referenced by the legacy FK.
+            streams = Stream.query.filter(
+                or_(
+                    Stream.tak_server_id == tak_server_id,
+                    Stream.tak_servers.any(id=tak_server_id),
+                )
+            ).all()
+            return [
+                _StreamRoute(s.id, s.name, s.plugin_type, s.is_active)
+                for s in streams
+            ]
+
+    async def _create_output_plugin(self, stream: _StreamRoute, plugin_manager):
+        """Build, start and cache the output plugin for a stream.
+
+        Must be called inside an app context while holding the stream's
+        ``_plugin_init_locks`` entry. The plugin is cached only after
+        ``start()`` succeeds, so no other worker can use it half-started.
+        Returns None when the stream has no usable output plugin.
+        """
+        from plugins.base_plugin import BaseOutputPlugin
+        from models.stream import Stream
+
+        stream_row = Stream.query.filter_by(id=stream.id).first()
+        if stream_row is None:
+            logger.debug(f"Stream {stream.id} no longer exists")
+            return None
+
+        # Create new plugin instance
+        plugin = plugin_manager.get_plugin(
+            stream.plugin_type, stream_row.get_plugin_config()
+        )
+
+        if not plugin:
+            logger.debug(f"No plugin instance for {stream.plugin_type}")
+            return None
+
+        # Check if plugin is an output plugin (inherits from BaseOutputPlugin)
+        if not isinstance(plugin, BaseOutputPlugin):
+            logger.debug(
+                f"Plugin {stream.plugin_type} is not an output plugin, skipping"
+            )
+            return None  # Skip GPS plugins
+
+        # Call start() if the plugin has it (for persistent connections)
+        if hasattr(plugin, "start") and callable(getattr(plugin, "start")):
+            try:
+                await plugin.start()
+                logger.info(
+                    f"Initialized output plugin {stream.plugin_type} for stream {stream.name}"
+                )
+            except Exception as e:
+                logger.error(
+                    f"Failed to start plugin {stream.plugin_type}: {e}",
+                    exc_info=True,
+                )
+                return None
+
+        # Cache the plugin instance
+        self._output_plugin_cache[stream.id] = plugin
+        logger.debug(f"Cached new plugin instance for stream {stream.id}")
+        return plugin
+
     async def _route_cot_to_plugins(self, cot_xml: bytes, tak_server_id: int):
         """
         Route CoT message to all output plugins for this TAK server.
@@ -1847,9 +2081,6 @@ class QueuedCOTService:
             tak_server_id: TAK server identifier
         """
         from plugins.plugin_manager import get_plugin_manager
-        from plugins.base_plugin import BaseOutputPlugin
-        from models.stream import Stream
-        from sqlalchemy import or_
         import app as flask_app
 
         try:
@@ -1865,25 +2096,16 @@ class QueuedCOTService:
             except Exception:
                 pass  # If parsing fails, let the message through for plugins to handle
 
+            # Streams for this TAK server come from a short-lived cache
+            # (cleanup_spec 2.5); the database is only queried on a miss.
+            streams = await self._get_stream_routes(tak_server_id)
+            logger.debug(
+                f"Found {len(streams)} streams for TAK server {tak_server_id}"
+            )
+
             # Ensure we're in an app context for database access
             # Use the global app instance from app.py
             with flask_app.app.app_context():
-                # Match streams via either the legacy single-server FK or the
-                # stream_tak_servers junction table (2.0.0 many-to-many). Without
-                # the junction-side clause, multi-server streams drop every event
-                # from any TAK server that isn't referenced by the legacy FK.
-                streams = (
-                    Stream.query.filter(
-                        or_(
-                            Stream.tak_server_id == tak_server_id,
-                            Stream.tak_servers.any(id=tak_server_id),
-                        )
-                    ).all()
-                )
-                logger.debug(
-                    f"Found {len(streams)} streams for TAK server {tak_server_id}"
-                )
-
                 plugin_manager = get_plugin_manager()
 
                 for stream in streams:
@@ -1899,51 +2121,25 @@ class QueuedCOTService:
                     )
 
                     # Check if we have a cached plugin instance
-                    if stream.id in self._output_plugin_cache:
-                        plugin = self._output_plugin_cache[stream.id]
+                    plugin = self._output_plugin_cache.get(stream.id)
+                    if plugin is not None:
                         logger.debug(
                             f"Using cached plugin instance for stream {stream.id}"
                         )
                     else:
-                        # Create new plugin instance
-                        plugin = plugin_manager.get_plugin(
-                            stream.plugin_type, stream.get_plugin_config()
+                        # RX routing workers run concurrently: only one may
+                        # create and start the plugin for a given stream.
+                        lock = self._plugin_init_locks.setdefault(
+                            stream.id, asyncio.Lock()
                         )
-
-                        if not plugin:
-                            logger.debug(f"No plugin instance for {stream.plugin_type}")
+                        async with lock:
+                            plugin = self._output_plugin_cache.get(stream.id)
+                            if plugin is None:
+                                plugin = await self._create_output_plugin(
+                                    stream, plugin_manager
+                                )
+                        if plugin is None:
                             continue
-
-                        # Check if plugin is an output plugin (inherits from BaseOutputPlugin)
-                        if not isinstance(plugin, BaseOutputPlugin):
-                            logger.debug(
-                                f"Plugin {stream.plugin_type} is not an output plugin, skipping"
-                            )
-                            continue  # Skip GPS plugins
-
-                        # Cache the plugin instance
-                        self._output_plugin_cache[stream.id] = plugin
-                        logger.debug(
-                            f"Cached new plugin instance for stream {stream.id}"
-                        )
-
-                        # Call start() if the plugin has it (for persistent connections)
-                        if hasattr(plugin, "start") and callable(
-                            getattr(plugin, "start")
-                        ):
-                            try:
-                                await plugin.start()
-                                logger.info(
-                                    f"Initialized output plugin {stream.plugin_type} for stream {stream.name}"
-                                )
-                            except Exception as e:
-                                logger.error(
-                                    f"Failed to start plugin {stream.plugin_type}: {e}",
-                                    exc_info=True,
-                                )
-                                # Remove from cache if start fails
-                                del self._output_plugin_cache[stream.id]
-                                continue
 
                     logger.debug(
                         f"Routing CoT message to output plugin: {stream.plugin_type} (stream: {stream.name})"
@@ -2666,6 +2862,8 @@ class QueuedCOTService:
             "worker_exists": worker_exists,
             "connection_exists": tak_server_id in self.connections,
             "queue_size": 0,
+            # Received CoT discarded because the RX routing buffer was full
+            "rx_messages_dropped": self._rx_dropped.get(tak_server_id, 0),
         }
 
         # Get queue size from queue manager
@@ -3104,6 +3302,8 @@ class QueuedCOTService:
             queue = self.queues[tak_server_id]
             removed_count = 0
             events_to_keep = []
+            # Set membership: this runs per batch against the whole queue
+            uids_to_remove = set(uids_to_remove)
 
             # Drain the queue and check each event
             while not queue.empty():
@@ -3137,7 +3337,12 @@ class QueuedCOTService:
         Args:
             stream_id: Specific stream ID to invalidate, or None to invalidate all
         """
+        # A stream changed: its TAK server membership or active flag may
+        # have too, so drop every cached stream lookup.
+        self._stream_route_cache.clear()
+
         if stream_id is not None:
+            self._plugin_init_locks.pop(stream_id, None)
             if stream_id in self._output_plugin_cache:
                 plugin = self._output_plugin_cache[stream_id]
                 try:
@@ -3186,6 +3391,7 @@ class QueuedCOTService:
                 logger.error(f"Error invalidating plugin cache: {e}")
         else:
             # Fallback: Just remove from cache without cleanup (shouldn't happen in normal operation)
+            self._stream_route_cache.clear()
             if stream_id is not None:
                 if stream_id in self._output_plugin_cache:
                     del self._output_plugin_cache[stream_id]
