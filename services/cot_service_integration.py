@@ -2535,26 +2535,36 @@ class QueuedCOTService:
                     cert_path, key_path = QueuedCOTService._create_temp_cert_files(
                         cert_pem, key_pem
                     )
+                    QueuedCOTService._track_temp_file(config, cert_path)
+                    QueuedCOTService._track_temp_file(config, key_path)
                     config.set("pytak", "PYTAK_TLS_CLIENT_CERT", cert_path)
                     config.set("pytak", "PYTAK_TLS_CLIENT_KEY", key_path)
 
-                    # Set CA certificate for SSL verification if present in the P12
+                    # Set CA certificate chain for SSL verification if present in the P12
                     if ca_pem:
                         ca_fd, ca_path = tempfile.mkstemp(
                             suffix=".pem", prefix="tak_ca_"
                         )
                         # Record the path before writing so callers can
                         # clean it up even if the write fails.
+                        QueuedCOTService._track_temp_file(config, ca_path)
                         config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
                         with os.fdopen(ca_fd, "wb") as ca_file:
                             ca_file.write(ca_pem)
-                    else:
-                        logger.warning(
-                            f"P12 for TAK server '{tak_server.name}' does not "
-                            f"contain a CA certificate — SSL verification may fail"
-                        )
                 except Exception as e:
                     logger.error(f"Failed to configure P12 certificate: {e}")
+
+            # pytak's SSL context trusts nothing beyond the CA file it is
+            # given, so without a configured CA fall back to the system
+            # (certifi) bundle rather than leaving no trust anchors at all.
+            if not config.get("pytak", "PYTAK_TLS_CLIENT_CAFILE", fallback=None):
+                import certifi
+
+                config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", certifi.where())
+                logger.debug(
+                    f"No CA configured for TAK server '{tak_server.name}'; "
+                    f"verifying against the system trust store"
+                )
 
         logger.debug(
             f"Created PyTAK config for {tak_server.name}: {dict(config['pytak'])}"
@@ -4202,7 +4212,6 @@ class QueuedCOTService:
         writer = None
         cert_path = None
         key_path = None
-        ca_path = None
 
         try:
             ssl_context = None
@@ -4222,14 +4231,12 @@ class QueuedCOTService:
                         ssl_context.load_cert_chain(
                             certfile=cert_path, keyfile=key_path
                         )
-                        # Load CA certificate for server verification if present
+                        # Trust the P12's CA chain in addition to the system
+                        # store already loaded by create_default_context()
                         if ca_pem:
-                            ca_fd, ca_path = tempfile.mkstemp(
-                                suffix=".pem", prefix="tak_ca_"
+                            ssl_context.load_verify_locations(
+                                cadata=ca_pem.decode("ascii")
                             )
-                            with os.fdopen(ca_fd, "wb") as ca_file:
-                                ca_file.write(ca_pem)
-                            ssl_context.load_verify_locations(cafile=ca_path)
                         logger.debug(
                             f"Loaded client certificate for TAK server '{tak_server.name}'"
                         )
@@ -4287,8 +4294,6 @@ class QueuedCOTService:
                 QueuedCOTService._cleanup_temp_files(cert_path)
             if key_path:
                 QueuedCOTService._cleanup_temp_files(key_path)
-            if ca_path:
-                QueuedCOTService._cleanup_temp_files(ca_path)
 
     @staticmethod
     def _create_ssl_context(tak_server):
@@ -4312,8 +4317,9 @@ class QueuedCOTService:
         """Extract certificate, key, and CA certificate from P12 data.
 
         Returns:
-            Tuple of (cert_pem, key_pem, ca_pem) where ca_pem is None
-            if the P12 does not contain a CA certificate chain.
+            Tuple of (cert_pem, key_pem, ca_pem). ca_pem holds every CA
+            certificate in the P12 (e.g. intermediate and root) as
+            concatenated PEM, or None if the P12 carries no CA chain.
         """
         try:
             password_bytes = password.encode("utf-8") if password else None
@@ -4328,11 +4334,13 @@ class QueuedCOTService:
                 encryption_algorithm=serialization.NoEncryption(),
             )
 
-            # Extract CA certificate from the chain if present
+            # Keep the whole CA chain: trusting only the first certificate
+            # breaks servers whose certificate is issued by an intermediate.
             ca_pem = None
             if additional_certificates:
-                ca_pem = additional_certificates[0].public_bytes(
-                    serialization.Encoding.PEM
+                ca_pem = b"".join(
+                    ca.public_bytes(serialization.Encoding.PEM)
+                    for ca in additional_certificates
                 )
 
             return cert_pem, key_pem, ca_pem
@@ -4365,21 +4373,33 @@ class QueuedCOTService:
             logger.error(f"Error creating temporary Certificate Files: {e}")
             raise
 
+    # pytak ignores keys it does not know; this one lists the temp files
+    # _create_pytak_config wrote, so cleanup never touches anything else
+    # (such as the system CA bundle referenced by PYTAK_TLS_CLIENT_CAFILE).
+    _PYTAK_TEMP_FILES_KEY = "TRAKBRIDGE_TEMP_FILES"
+
+    @staticmethod
+    def _track_temp_file(config, path: str) -> None:
+        """Record a temp file written for a pytak config."""
+        key = QueuedCOTService._PYTAK_TEMP_FILES_KEY
+        existing = config.get("pytak", key, fallback="")
+        paths = [p for p in existing.split(os.pathsep) if p] + [path]
+        config.set("pytak", key, os.pathsep.join(paths))
+
     @staticmethod
     def _cleanup_pytak_config_files(config) -> None:
-        """Delete the cert/key/CA temp files a pytak config points to.
+        """Delete the cert/key/CA temp files ``_create_pytak_config`` wrote.
 
-        ``_create_pytak_config`` writes these from the TAK server's P12
-        (the key unencrypted). pytak reads them once, inside
-        ``protocol_factory``, so they must be removed as soon as that
-        call returns or raises.
+        These come from the TAK server's P12 (the key unencrypted). pytak
+        reads them once, inside ``protocol_factory``, so they must be
+        removed as soon as that call returns or raises. Only files listed
+        under ``_PYTAK_TEMP_FILES_KEY`` are deleted.
         """
         if not config:
             return
+        tracked = config.get(QueuedCOTService._PYTAK_TEMP_FILES_KEY) or ""
         QueuedCOTService._cleanup_temp_files(
-            config.get("PYTAK_TLS_CLIENT_CERT"),
-            config.get("PYTAK_TLS_CLIENT_KEY"),
-            config.get("PYTAK_TLS_CLIENT_CAFILE"),
+            *[p for p in tracked.split(os.pathsep) if p]
         )
 
     @staticmethod
