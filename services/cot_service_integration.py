@@ -24,6 +24,7 @@ Created: 2025-09-17
 
 import asyncio
 import logging
+import math
 import os
 import re
 import secrets
@@ -256,6 +257,9 @@ STREAM_ROUTE_CACHE_TTL_SECONDS = 10.0
 # truncated: a cut-off icon path or symbol code would be silently wrong.
 MAX_COT_ATTRIB_LENGTH = 1024
 MAX_COT_ATTRIB_NAME_LENGTH = 64
+
+# One complete <event>...</event> block in a received byte stream
+_COT_EVENT_RE = re.compile(rb"<event\b[^>]*>.*?</event>", re.DOTALL)
 
 
 class QueuedCOTService:
@@ -1094,8 +1098,6 @@ class QueuedCOTService:
             )
 
             # Split locations into chunks for concurrent processing
-            import math
-
             chunk_size = max(1, math.ceil(len(locations) / max_concurrent_tasks))
             chunks = [
                 locations[i : i + chunk_size]
@@ -1924,22 +1926,15 @@ class QueuedCOTService:
         Returns:
             (complete_messages, remaining_buffer)
         """
-        import re
-
         messages = []
-        pattern = rb"<event\b[^>]*>.*?</event>"
+        last_match_end = 0
 
-        for match in re.finditer(pattern, buffer, re.DOTALL):
+        # One pass: collect messages and note where the last one ends
+        for match in _COT_EVENT_RE.finditer(buffer):
             messages.append(match.group(0))
+            last_match_end = match.end()
 
-        if messages:
-            # Find position after last complete message
-            last_match_end = list(re.finditer(pattern, buffer, re.DOTALL))[-1].end()
-            remaining = buffer[last_match_end:]
-        else:
-            remaining = buffer
-
-        return messages, remaining
+        return messages, buffer[last_match_end:]
 
     def _is_malicious_xml(self, cot_xml: bytes) -> bool:
         """
@@ -2190,36 +2185,54 @@ class QueuedCOTService:
         Args:
             stream_id: Specific stream to flush, or None to flush all
         """
+        # Determine which streams to flush
+        stream_ids = [stream_id] if stream_id else list(self._output_stats.keys())
+
+        # Take the counts before writing: routing workers keep counting
+        # while the write runs in its thread, and those must not be lost
+        counts = {}
+        for sid in stream_ids:
+            count = self._output_stats.get(sid, 0)
+            if count > 0:
+                counts[sid] = count
+                self._output_stats[sid] = 0
+                self._stats_last_flush[sid] = datetime.now(timezone.utc)
+
+        if not counts:
+            return
+
+        try:
+            # The database write must not block the event loop
+            await asyncio.get_running_loop().run_in_executor(
+                None, QueuedCOTService._write_output_stats, counts
+            )
+            logger.debug(f"Flushed output stats for {len(counts)} streams")
+        except Exception as e:
+            logger.error(f"Failed to flush output stats: {e}")
+            # Restore the counts so the next flush retries them
+            for sid, count in counts.items():
+                self._output_stats[sid] = self._output_stats.get(sid, 0) + count
+
+    @staticmethod
+    def _write_output_stats(counts: Dict[int, int]) -> None:
+        """Add message counts to their streams in one transaction.
+
+        Runs in an executor thread, so it opens its own app context."""
+        import app as flask_app
         from database import db
         from models.stream import Stream
 
-        try:
-            # Determine which streams to flush
-            stream_ids = [stream_id] if stream_id else list(self._output_stats.keys())
-
-            if not stream_ids:
-                return
-
-            # Batch update all streams in a single transaction
-            for sid in stream_ids:
-                count = self._output_stats.get(sid, 0)
-                if count > 0:
+        with flask_app.app.app_context():
+            try:
+                for sid, count in counts.items():
                     stream = db.session.get(Stream, sid)
                     if stream:
                         stream.update_stats(messages_sent=count)
                         logger.debug(f"Flushing {count} messages for stream {sid}")
-
-                    # Reset counter and update flush time
-                    self._output_stats[sid] = 0
-                    self._stats_last_flush[sid] = datetime.now(timezone.utc)
-
-            # Commit once for all updates
-            db.session.commit()
-            logger.debug(f"Flushed output stats for {len(stream_ids)} streams")
-
-        except Exception as e:
-            logger.error(f"Failed to flush output stats: {e}")
-            db.session.rollback()
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                raise
 
     def _cleanup_stale_output_stats(self):
         """Remove entries for deleted/disabled streams to prevent memory leaks"""
@@ -2358,7 +2371,7 @@ class QueuedCOTService:
                 return False
 
             phase = time.monotonic()
-            test_config = await self._create_pytak_config(tak_server)
+            test_config = self._create_pytak_config(tak_server)
             timings["config"] = time.monotonic() - phase
 
             phase = time.monotonic()
@@ -2430,7 +2443,7 @@ class QueuedCOTService:
             logger.info(f"Creating PyTAK connection for {tak_server.name}")
 
             # Create PyTAK configuration
-            config = await self._create_pytak_config(tak_server)
+            config = self._create_pytak_config(tak_server)
 
             # Create connection using PyTAK's protocol factory with timeout
             logger.debug(
@@ -2490,7 +2503,7 @@ class QueuedCOTService:
             logger.error(error_msg)
             return None
 
-    async def _create_pytak_config(self, tak_server):
+    def _create_pytak_config(self, tak_server):
         """Create PyTAK configuration from TAK server settings"""
         from configparser import ConfigParser
 
@@ -3999,8 +4012,6 @@ class QueuedCOTService:
         Returns:
             True if name is valid XML name
         """
-        import re
-
         if not name or not isinstance(name, str):
             return False
         if len(name) > MAX_COT_ATTRIB_NAME_LENGTH:

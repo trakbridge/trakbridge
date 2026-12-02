@@ -82,7 +82,7 @@ class TestCreatePytakConnectionBreaker:
         with (
             patch.object(service, "_get_tak_circuit_breaker", return_value=breaker),
             patch.object(
-                service, "_create_pytak_config", new=AsyncMock(return_value={})
+                service, "_create_pytak_config", new=MagicMock(return_value={})
             ),
             patch(
                 "services.cot_service_integration.pytak.protocol_factory",
@@ -105,7 +105,7 @@ class TestCreatePytakConnectionBreaker:
         with (
             patch.object(service, "_get_tak_circuit_breaker", return_value=breaker),
             patch.object(
-                service, "_create_pytak_config", new=AsyncMock(return_value={})
+                service, "_create_pytak_config", new=MagicMock(return_value={})
             ),
             patch(
                 "services.cot_service_integration.pytak.protocol_factory",

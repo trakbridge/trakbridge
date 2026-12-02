@@ -192,7 +192,7 @@ class TestPytakConfigFiles:
     async def test_config_writes_cert_key_and_ca(self, cert_dir):
         """Baseline: the P12 is really unpacked into three PEM files."""
         service = _make_service()
-        config = await service._create_pytak_config(_tak_server(port=1))
+        config = service._create_pytak_config(_tak_server(port=1))
         try:
             assert len(list(cert_dir.iterdir())) == 3
             assert config.get("PYTAK_TLS_CLIENT_CERT")

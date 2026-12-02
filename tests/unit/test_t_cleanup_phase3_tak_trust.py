@@ -167,7 +167,7 @@ class TestFullChainFromP12:
 class TestSystemTrustFallback:
     async def test_no_ca_in_p12_uses_system_bundle(self, cert_dir):
         service = _make_service()
-        config = await service._create_pytak_config(_tak_server(1, cas=None))
+        config = service._create_pytak_config(_tak_server(1, cas=None))
         try:
             assert config.get("PYTAK_TLS_CLIENT_CAFILE") == certifi.where()
         finally:
