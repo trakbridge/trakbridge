@@ -11,8 +11,7 @@ numbered finding:
 - 1.3 Temporary password exposed in flash message
 - 1.4 API key check is a no-op stub
 
-Items 1.2, 1.3, and 1.4 land in later commits in this branch; see
-the matching `TestItem12`, `TestItem13`, `TestItem14` classes below.
+Each finding has a matching `TestItemNN` class below.
 """
 
 import pytest
@@ -381,3 +380,50 @@ class TestItem13TempPasswordNotFlashed:
         temp_password = self._extract_temp_password(resp)
         assert temp_password not in caplog.text
 
+
+# =========================================================================
+# 1.4 API key check is a no-op stub
+# =========================================================================
+
+
+class TestItem14NoPhantomApiKeyAuth:
+    """`api_key_or_auth_required` used to read an `X-API-Key` header and
+    `pass`, implying validation that never happened. Real `tb_pat_`
+    bearer validation replaced the stub, but the OpenAPI spec and the
+    docs kept advertising `X-API-Key` as a working scheme.
+
+    These tests pin down that the header grants nothing, and that
+    nothing tells integrators it does.
+    """
+
+    def test_x_api_key_header_alone_is_rejected(self, client):
+        resp = client.get(
+            "/api/status", headers={"X-API-Key": "anything-at-all"}
+        )
+        assert resp.status_code == 401
+
+    def test_openapi_spec_does_not_advertise_x_api_key(self, app):
+        from services.openapi_service import build_spec_dict
+
+        with app.app_context():
+            spec = build_spec_dict(app)
+        schemes = spec["components"]["securitySchemes"]
+        advertised_headers = {
+            s.get("name") for s in schemes.values() if s.get("in") == "header"
+        }
+        assert "X-API-Key" not in advertised_headers
+
+    def test_docs_do_not_instruct_x_api_key(self):
+        """Docs may say the header is unsupported, but must never show
+        it being sent (``X-API-Key: <value>``)."""
+        from pathlib import Path
+
+        offenders = [
+            str(p)
+            for p in Path("docs").glob("*.md")
+            if "X-API-Key:" in p.read_text()
+        ]
+        assert not offenders, (
+            "Docs still tell users to send X-API-Key, which "
+            f"authenticates nothing: {offenders}"
+        )

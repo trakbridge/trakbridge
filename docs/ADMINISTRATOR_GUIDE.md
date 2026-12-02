@@ -141,14 +141,16 @@ authentication:
 #### Health Monitoring
 
 ##### System Health Checks
-Regular monitoring of system components:
+Regular monitoring of system components. Authenticated endpoints take a
+user API key (`tb_pat_...`) created under **Profile → API Keys**; see
+[API Reference — Authentication](API_REFERENCE.md#authentication).
 
 ```bash
 # Basic health check
 curl http://localhost:8080/api/health
 
 # Detailed component health
-curl -H "X-API-Key: admin-key" http://localhost:8080/api/health/detailed
+curl -H "Authorization: Bearer $TRAKBRIDGE_API_KEY" http://localhost:8080/api/health/detailed
 
 # Kubernetes readiness/liveness probes
 curl http://localhost:8080/api/health/ready
@@ -227,10 +229,10 @@ tail -f logs/trakbridge.log | grep -i "security\|permission\|unauthorized"
 ##### Plugin Status Monitoring
 ```bash
 # Check all plugin health
-curl -H "X-API-Key: admin-key" http://localhost:8080/api/health/plugins
+curl -H "Authorization: Bearer $TRAKBRIDGE_API_KEY" http://localhost:8080/api/health/plugins
 
 # Get plugin categories and counts
-curl -H "X-API-Key: admin-key" http://localhost:8080/api/plugins/category-statistics
+curl -H "Authorization: Bearer $TRAKBRIDGE_API_KEY" http://localhost:8080/api/plugins/category-statistics
 ```
 
 **Plugin Health Indicators**:

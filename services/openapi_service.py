@@ -240,21 +240,6 @@ def _register_security_schemes(spec: APISpec) -> None:
             ),
         },
     )
-    spec.components.security_scheme(
-        "apiKeyAuth",
-        {
-            "type": "apiKey",
-            "in": "header",
-            "name": "X-API-Key",
-            "description": (
-                "Legacy header scheme retained for backwards "
-                "compatibility on endpoints that historically used "
-                "the api_key_or_auth_required decorator. New "
-                "integrations should use `bearerAuth` with a "
-                "`tb_pat_` token from /auth/api-keys instead."
-            ),
-        },
-    )
 
 
 def _build_info() -> Dict[str, Any]:
