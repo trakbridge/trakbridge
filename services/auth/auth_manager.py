@@ -34,7 +34,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 # Third-party imports
-from flask import current_app, request
+from flask import request
 
 # Local application imports
 from models.user import AccountStatus, AuthProvider, User, UserRole, UserSession
@@ -690,22 +690,16 @@ class AuthenticationManager:
             }
 
     def _get_client_ip(self) -> str:
-        """Get client IP with X-Forwarded-For validation"""
+        """Get the client IP used for rate limiting and audit events.
+
+        Uses ``request.remote_addr`` only. Behind a trusted proxy, app.py
+        wraps the app in werkzeug's ProxyFix (PROXY_TRUSTED /
+        TRUSTED_PROXY_COUNT), which sets ``remote_addr`` to the client
+        address the trusted proxy reported. Reading X-Forwarded-For here
+        directly would trust entries the client wrote itself.
+        """
         try:
             if request:
-                # Check if behind trusted proxy
-                proxy_trusted = current_app.config.get('PROXY_TRUSTED', False)
-
-                if proxy_trusted:
-                    # Get first IP from X-Forwarded-For (client IP)
-                    forwarded = request.environ.get('HTTP_X_FORWARDED_FOR')
-                    if forwarded:
-                        # Take first IP, ignore proxy chain
-                        client_ip = forwarded.split(',')[0].strip()
-                        logger.debug(f"Client IP from X-Forwarded-For: {client_ip}")
-                        return client_ip
-
-                # Direct connection or untrusted proxy
                 return request.remote_addr or "unknown"
         except RuntimeError:
             pass

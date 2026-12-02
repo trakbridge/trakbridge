@@ -123,7 +123,7 @@ def _handle_local_login(auth_manager: AuthenticationManager):
 
     # Get request info for session creation
     request_info = {
-        "ip_address": request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr),
+        "ip_address": request.remote_addr,
         "user_agent": request.headers.get("User-Agent", ""),
     }
 
@@ -201,7 +201,7 @@ def _handle_ldap_login(auth_manager: AuthenticationManager):
 
     # Get request info for session creation
     request_info = {
-        "ip_address": request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr),
+        "ip_address": request.remote_addr,
         "user_agent": request.headers.get("User-Agent", ""),
     }
 
@@ -344,9 +344,7 @@ def oidc_callback():
 
             # Get request info for session creation
             request_info = {
-                "ip_address": request.environ.get(
-                    "HTTP_X_FORWARDED_FOR", request.remote_addr
-                ),
+                "ip_address": request.remote_addr,
                 "user_agent": request.headers.get("User-Agent", ""),
                 "provider_session_data": response.session_data,
             }
@@ -959,9 +957,7 @@ def force_password_change():
         auth_manager = get_auth_manager()
         if auth_manager:
             request_info = {
-                "ip_address": request.environ.get(
-                    "HTTP_X_FORWARDED_FOR", request.remote_addr
-                ),
+                "ip_address": request.remote_addr,
                 "user_agent": request.headers.get("User-Agent", ""),
             }
 
