@@ -583,7 +583,13 @@ class TestTestConnection:
             def fake_connect(host, port, keepalive):
                 # Invoke the callback that was registered
                 if hasattr(mock_client, "_on_connect_cb") and mock_client._on_connect_cb:
-                    mock_client._on_connect_cb(mock_client, None, {}, 0)
+                    from paho.mqtt.packettypes import PacketTypes
+                    from paho.mqtt.reasoncodes import ReasonCode
+
+                    success = ReasonCode(PacketTypes.CONNACK, "Success")
+                    mock_client._on_connect_cb(
+                        mock_client, None, {}, success, None
+                    )
 
             mock_client.connect.side_effect = fake_connect
             # Capture the callback registration

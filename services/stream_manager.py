@@ -893,6 +893,9 @@ class StreamManager:
     def _run_coroutine_threadsafe(self, coro, timeout=60):
         """Run a coroutine in the background event loop from another thread"""
         if not self._loop or self._loop.is_closed():
+            # Callers build the coroutine before calling us; close it so
+            # it is not leaked as a "never awaited" coroutine.
+            coro.close()
             raise RuntimeError("Background event loop is not running")
 
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
