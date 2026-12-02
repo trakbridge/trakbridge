@@ -57,6 +57,7 @@ from services.auth import (
     session_only,
 )
 from services.auth.base_provider import AuthenticationResult
+from services.auth.safe_redirect import safe_redirect_url
 
 # Module-level logger
 from services.logging_service import get_module_logger
@@ -80,7 +81,7 @@ def login():
     # Check if already authenticated
     if get_current_user():
         next_url = session.pop("next_url", url_for("main.index"))
-        return redirect(next_url)
+        return redirect(safe_redirect_url(next_url, url_for("main.index")))
 
     auth_manager = get_auth_manager()
     if not auth_manager:
@@ -172,7 +173,7 @@ def _handle_local_login(auth_manager: AuthenticationManager):
 
         # Redirect to next URL or dashboard
         next_url = session.pop("next_url", url_for("main.index"))
-        return redirect(next_url)
+        return redirect(safe_redirect_url(next_url, url_for("main.index")))
     elif response.result == AuthenticationResult.PASSWORD_EXPIRED:
         session["password_change_user_id"] = response.user.id
         logger.info(
@@ -237,7 +238,7 @@ def _handle_ldap_login(auth_manager: AuthenticationManager):
 
         # Redirect to next URL or dashboard
         next_url = session.pop("next_url", url_for("main.index"))
-        return redirect(next_url)
+        return redirect(safe_redirect_url(next_url, url_for("main.index")))
     else:
         flash(response.message, "error")
         return redirect(url_for("auth.login"))
@@ -367,7 +368,9 @@ def oidc_callback():
 
             # Redirect to next URL or dashboard
             next_url = session.pop("next_url", url_for("main.index"))
-            return redirect(next_url)
+            return redirect(
+                safe_redirect_url(next_url, url_for("main.index"))
+            )
         else:
             flash(response.message, "error")
             return redirect(url_for("auth.login"))
