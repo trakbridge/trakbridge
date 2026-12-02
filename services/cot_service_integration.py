@@ -287,7 +287,7 @@ class QueuedCOTService:
         if not _bypass_singleton_check and QueuedCOTService._instance is not None:
             error_msg = (
                 f"QueuedCOTService is a singleton. Use get_cot_service() instead of direct instantiation. "
-                f"Existing instance: {id(QueuedCOTService._instance)}, attempted at {datetime.now()}"
+                f"Existing instance: {id(QueuedCOTService._instance)}, attempted at {datetime.now(timezone.utc)}"
             )
             logger.error(f"Singleton violation detected: {error_msg}")
             logger.debug(
@@ -337,7 +337,7 @@ class QueuedCOTService:
         self._stats_flush_interval = 30  # Flush stats every 30 seconds
         self._stats_max_entries = 1000  # Prevent unbounded growth
         self._stats_cleanup_interval = 300  # 5 minutes
-        self._last_stats_cleanup = datetime.now()
+        self._last_stats_cleanup = datetime.now(timezone.utc)
 
         # Configuration tracking for change detection
         self.last_config_hash = None
@@ -385,9 +385,9 @@ class QueuedCOTService:
         actual_batch_size = self.queue_manager.config.get("batch_size", "not set")
         logger.info(f"QueueManager created with batch_size: {actual_batch_size}")
 
-        logger.debug(f"COT Service singleton instance created at {datetime.now()}")
+        logger.debug(f"COT Service singleton instance created at {datetime.now(timezone.utc)}")
         logger.debug(
-            f"Singleton instance tracking: _instance set to {id(self)} at {datetime.now()}"
+            f"Singleton instance tracking: _instance set to {id(self)} at {datetime.now(timezone.utc)}"
         )
         logger.info("COT Service initialised with queue management integration")
 
@@ -947,33 +947,10 @@ class QueuedCOTService:
                 # Validate and clean location data first
                 cleaned_location = QueuedCOTService._validate_location_data(location)
 
-                # Parse timestamp - ensure we get a proper datetime object
-                if "timestamp" in cleaned_location and cleaned_location["timestamp"]:
-                    if isinstance(cleaned_location["timestamp"], str):
-                        try:
-                            event_time = datetime.fromisoformat(
-                                cleaned_location["timestamp"].replace("Z", "+00:00")
-                            )
-                            # Remove timezone info to avoid issues
-                            if event_time.tzinfo is not None:
-                                event_time = event_time.replace(tzinfo=None)
-                        except (ValueError, TypeError) as e:
-                            logger.warning(
-                                f"Invalid timestamp format: {cleaned_location['timestamp']}, error: {e}"
-                            )
-                            event_time = datetime.now()
-                    elif isinstance(cleaned_location["timestamp"], datetime):
-                        event_time = cleaned_location["timestamp"]
-                        # Remove timezone info to avoid issues
-                        if event_time.tzinfo is not None:
-                            event_time = event_time.replace(tzinfo=None)
-                    else:
-                        logger.warning(
-                            f"Unexpected timestamp type: {type(cleaned_location['timestamp'])}"
-                        )
-                        event_time = datetime.now()
-                else:
-                    event_time = datetime.now()
+                # Parse timestamp - always an aware UTC datetime
+                event_time = QueuedCOTService._event_time_utc(
+                    cleaned_location.get("timestamp")
+                )
 
                 # Determine COT type
                 if cot_type_mode == "per_point":
@@ -1293,7 +1270,7 @@ class QueuedCOTService:
                 logger.debug("Captured event loop for sync cleanup operations")
 
             logger.debug(
-                f"Starting worker for TAK server {tak_server.name} (ID: {tak_server_id}) at {datetime.now()}"
+                f"Starting worker for TAK server {tak_server.name} (ID: {tak_server_id}) at {datetime.now(timezone.utc)}"
             )
             logger.debug(
                 f"Worker creation context: total_existing_workers={len(self.workers)}, singleton_instance_id={id(self)}"
@@ -1379,7 +1356,7 @@ class QueuedCOTService:
                     f"Transmission worker started for TAK server {tak_server.name}"
                 )
                 logger.debug(
-                    f"Worker thread started: server_id={tak_server_id}, server_name={tak_server.name}, timestamp={datetime.now()}"
+                    f"Worker thread started: server_id={tak_server_id}, server_name={tak_server.name}, timestamp={datetime.now(timezone.utc)}"
                 )
 
                 # Create PyTAK connection (reusing existing logic). The
@@ -1644,17 +1621,17 @@ class QueuedCOTService:
                 f"{tak_server.name}: {exc}"
             )
             return
-        last_identity_send = datetime.now()
+        last_identity_send = datetime.now(timezone.utc)
 
         while self._running:
             try:
                 # Periodic identity heartbeat keeps the subscription alive
                 # but is NOT what stamps it (the connect-time send above is).
                 if (
-                    datetime.now() - last_identity_send
+                    datetime.now(timezone.utc) - last_identity_send
                 ).total_seconds() >= IDENTITY_INTERVAL_SECONDS:
                     await self._send_identity_heartbeat(writer, tak_server, "heartbeat")
-                    last_identity_send = datetime.now()
+                    last_identity_send = datetime.now(timezone.utc)
 
                 # Flush any pending TX summary (so low-rate streams still get
                 # periodic visibility instead of holding stats forever).
@@ -2187,7 +2164,7 @@ class QueuedCOTService:
         if count == 0:
             return
 
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         last_flush = self._stats_last_flush.get(stream_id)
 
         # Flush if interval elapsed or never flushed
@@ -2232,7 +2209,7 @@ class QueuedCOTService:
 
                     # Reset counter and update flush time
                     self._output_stats[sid] = 0
-                    self._stats_last_flush[sid] = datetime.now()
+                    self._stats_last_flush[sid] = datetime.now(timezone.utc)
 
             # Commit once for all updates
             db.session.commit()
@@ -2928,7 +2905,7 @@ class QueuedCOTService:
             logger.debug(
                 f"Configuration change tracking - active workers before: {list(self.workers.keys())}"
             )
-            logger.debug(f"Configuration change timestamp: {datetime.now()}")
+            logger.debug(f"Configuration change timestamp: {datetime.now(timezone.utc)}")
             logger.debug(
                 f"Configuration change context: singleton_id={id(self)}, worker_count={len(self.workers)}"
             )
@@ -2952,7 +2929,7 @@ class QueuedCOTService:
 
             # Update configuration tracking
             self.config_change_count += 1
-            self.last_config_change_timestamp = datetime.now()
+            self.last_config_change_timestamp = datetime.now(timezone.utc)
 
             # Update queue manager configuration
             await self.queue_manager.on_configuration_change(new_config)
@@ -2977,7 +2954,7 @@ class QueuedCOTService:
             tak_server_id: TAK server identifier
         """
         logger.debug(
-            f"Stopping worker for TAK server {tak_server_id} at {datetime.now()}"
+            f"Stopping worker for TAK server {tak_server_id} at {datetime.now(timezone.utc)}"
         )
         logger.debug(
             f"Pre-stop worker registry state: {list(self.workers.keys())} active workers"
@@ -2993,7 +2970,7 @@ class QueuedCOTService:
                 pass
             del self.workers[tak_server_id]
             logger.debug(
-                f"Worker task stopped and removed from registry for TAK server {tak_server_id} at {datetime.now()}"
+                f"Worker task stopped and removed from registry for TAK server {tak_server_id} at {datetime.now(timezone.utc)}"
             )
             logger.debug(
                 f"Worker mapping removed: TAK_server_{tak_server_id} no longer mapped"
@@ -3039,7 +3016,7 @@ class QueuedCOTService:
                 )
 
         logger.debug(
-            f"Complete cleanup finished for TAK server {tak_server_id} at {datetime.now()}"
+            f"Complete cleanup finished for TAK server {tak_server_id} at {datetime.now(timezone.utc)}"
         )
         logger.debug(
             f"Post-cleanup worker registry state: {list(self.workers.keys())} active workers"
@@ -3064,7 +3041,7 @@ class QueuedCOTService:
             tak_server_name = f"TAK Server {tak_server_id}"
 
         logger.debug(
-            f"Comprehensive worker cleanup for TAK server {tak_server_id} ({tak_server_name}) at {datetime.now()}"
+            f"Comprehensive worker cleanup for TAK server {tak_server_id} ({tak_server_name}) at {datetime.now(timezone.utc)}"
         )
         logger.debug(
             f"Pre-comprehensive-cleanup worker registry: {list(self.workers.keys())}"
@@ -3468,7 +3445,7 @@ class QueuedCOTService:
             circuit_config = self.parallel_config.get("circuit_breaker", {})
             recovery_timeout = circuit_config.get("recovery_timeout", 60.0)
             if (
-                datetime.now() - self._circuit_breaker_open_time
+                datetime.now(timezone.utc) - self._circuit_breaker_open_time
             ).total_seconds() > recovery_timeout:
                 self._circuit_breaker_open = False
                 self._circuit_breaker_failures = 0
@@ -3491,7 +3468,7 @@ class QueuedCOTService:
             and not self._circuit_breaker_open
         ):
             self._circuit_breaker_open = True
-            self._circuit_breaker_open_time = datetime.now()
+            self._circuit_breaker_open_time = datetime.now(timezone.utc)
             logger.warning(
                 f"Circuit breaker opened after {self._circuit_breaker_failures} failures"
             )
@@ -3967,6 +3944,36 @@ class QueuedCOTService:
         return xml_bytes
 
     @staticmethod
+    def _event_time_utc(timestamp: Any) -> datetime:
+        """Normalise a plugin timestamp to an aware UTC datetime.
+
+        CoT times are formatted with a literal "Z", so every event time
+        must really be UTC. ISO strings and datetimes with an offset are
+        converted; naive ones are taken as UTC. Missing or unparseable
+        values fall back to the current UTC time.
+        """
+        if not timestamp:
+            return datetime.now(timezone.utc)
+
+        if isinstance(timestamp, str):
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (ValueError, TypeError) as e:
+                logger.warning(
+                    f"Invalid timestamp format: {timestamp!r:.100}, error: {e}"
+                )
+                return datetime.now(timezone.utc)
+        elif isinstance(timestamp, datetime):
+            parsed = timestamp
+        else:
+            logger.warning(f"Unexpected timestamp type: {type(timestamp)}")
+            return datetime.now(timezone.utc)
+
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
     def _bounded_attrib_value(value: Any, label: str) -> Optional[str]:
         """Return a custom CoT value as a string, or None if it is longer
         than MAX_COT_ATTRIB_LENGTH (dropped with a warning, not truncated)."""
@@ -4057,19 +4064,10 @@ class QueuedCOTService:
                     )
                     continue
 
-                # Use existing logic from your current implementation
-                if "timestamp" in location and location["timestamp"]:
-                    if isinstance(location["timestamp"], str):
-                        try:
-                            event_time = datetime.fromisoformat(
-                                location["timestamp"].replace("Z", "+00:00")
-                            ).replace(tzinfo=None)
-                        except ValueError:
-                            event_time = datetime.now(timezone.utc)
-                    else:
-                        event_time = location["timestamp"]
-                else:
-                    event_time = datetime.now(timezone.utc)
+                # Parse timestamp - always an aware UTC datetime
+                event_time = QueuedCOTService._event_time_utc(
+                    location.get("timestamp")
+                )
 
                 time_str = event_time.strftime("%Y-%m-%dT%H:%M:%SZ")
                 stale_str = (event_time + timedelta(seconds=stale_time)).strftime(
@@ -4437,7 +4435,7 @@ def get_queued_cot_service(
     if _queued_service is None:
         # Create new instance with bypass for compatibility
         logger.debug(
-            f"Creating legacy queued COT service instance via get_queued_cot_service() at {datetime.now()}"
+            f"Creating legacy queued COT service instance via get_queued_cot_service() at {datetime.now(timezone.utc)}"
         )
         _queued_service = QueuedCOTService(queue_config, _bypass_singleton_check=True)
     return _queued_service
@@ -4448,13 +4446,13 @@ def reset_queued_cot_service():
     global _queued_service
     if _queued_service is not None:
         logger.debug(
-            f"Resetting legacy queued COT service instance {id(_queued_service)} at {datetime.now()}"
+            f"Resetting legacy queued COT service instance {id(_queued_service)} at {datetime.now(timezone.utc)}"
         )
     _queued_service = None
     # Also reset the singleton instance
     if QueuedCOTService._instance is not None:
         logger.debug(
-            f"Resetting singleton instance {id(QueuedCOTService._instance)} at {datetime.now()}"
+            f"Resetting singleton instance {id(QueuedCOTService._instance)} at {datetime.now(timezone.utc)}"
         )
         QueuedCOTService._instance = None
     # Worker/connection tracking is class-level state shared across
