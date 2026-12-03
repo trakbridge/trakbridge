@@ -184,7 +184,7 @@ class TestTouchLastUsed:
         self, app, valid_key, db_session
     ):
         key, _plaintext = valid_key
-        key.last_used_at = datetime.utcnow() - (
+        key.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None) - (
             LAST_USED_THROTTLE + timedelta(seconds=10)
         )
         db_session.commit()

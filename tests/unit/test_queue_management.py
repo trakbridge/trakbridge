@@ -22,6 +22,7 @@ from models.tak_server import TakServer
 from models.stream import Stream
 from utils.cot_test_helpers import (
     create_test_cot_event,
+    drain_queue_batches,
     get_queue_for_server,
     enqueue_test_event,
     create_queue_config,
@@ -177,35 +178,27 @@ class TestQueueSizeManagement:
             cot_service = get_cot_service()
             tak_server = TakServer(id=1, name="test", host="localhost", port=8089)
 
-            # Mock the transmission method
-            transmitted_batches = []
-
-            async def mock_transmit_batch(events, server):
-                transmitted_batches.append(len(events))
-
             # Create queue first
             await cot_service.queue_manager.create_queue(tak_server.id)
 
-            with patch.object(
-                cot_service, "_transmit_events_batch", side_effect=mock_transmit_batch
-            ):
-                # Queue multiple events
-                for i in range(7):  # More than one batch
-                    event = create_test_cot_event(f"batch-event-{i}")
-                    await enqueue_test_event(cot_service, tak_server.id, event)
+            # Queue multiple events
+            for i in range(7):  # More than one batch
+                event = create_test_cot_event(f"batch-event-{i}")
+                await enqueue_test_event(cot_service, tak_server.id, event)
 
-                # Trigger batch transmission
-                await cot_service._process_transmission_batches(
-                    tak_server.id, tak_server
-                )
+            # Drain the queue the way the TX loop does
+            transmitted_batches = [
+                len(batch)
+                for batch in await drain_queue_batches(cot_service, tak_server.id)
+            ]
 
-                # Should have transmitted in batches of specified size
-                assert len(transmitted_batches) >= 2  # At least 2 batches
-                assert all(
-                    batch_size <= size <= batch_size
-                    for size in transmitted_batches[:-1]
-                )  # All but last should be full batches
-                assert sum(transmitted_batches) == 7  # All events transmitted
+            # Should have transmitted in batches of specified size
+            assert len(transmitted_batches) >= 2  # At least 2 batches
+            assert all(
+                batch_size <= size <= batch_size
+                for size in transmitted_batches[:-1]
+            )  # All but last should be full batches
+            assert sum(transmitted_batches) == 7  # All events transmitted
 
     @pytest.mark.asyncio
     async def test_configuration_change_flushes_queue(self):

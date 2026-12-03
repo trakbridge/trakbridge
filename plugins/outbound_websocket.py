@@ -490,13 +490,25 @@ class OutboundWebSocket(BaseOutputPlugin):
 
         redacted = _redact_url(url)
         try:
+            # ws_connect has no per-call handshake timeout: the upgrade
+            # request runs under the session's ClientTimeout. connect
+            # bounds TCP/TLS setup and sock_read bounds waiting for the
+            # 101 response; once upgraded, aiohttp replaces the read
+            # timeout with ClientWSTimeout.ws_receive (None = no limit),
+            # so established streams are not cut off.
             if self._session is None:
-                self._session = aiohttp.ClientSession()
+                self._session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(
+                        total=None,
+                        connect=timeout_sec,
+                        sock_read=timeout_sec,
+                    )
+                )
 
             self._ws = await self._session.ws_connect(
                 url,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=timeout_sec),
+                timeout=aiohttp.ClientWSTimeout(ws_close=timeout_sec),
             )
             self._connected = True
             # Start the reader task to detect server-initiated CLOSE frames.

@@ -1,3 +1,72 @@
+## [v2.3.0] - TBD
+
+### Security
+- **LDAP filter injection (cleanup_spec 1.1):** the user-search username is now escaped with `escape_filter_chars`.
+- **Open redirect after login (1.2):** only relative, same-site `next` targets are followed.
+- **Admin-reset temp password (1.3):** now shown once on a `no-store` page instead of in a flash message, which was readable in the signed (not encrypted) session cookie. API-key creation responses are `no-store` too.
+- **`X-API-Key` (1.4):** removed from the OpenAPI spec, Administrator Guide and API Reference; only `Authorization: Bearer tb_pat_…` is documented.
+- **Client IP (2.6):** the session IP and the login rate-limit/lockout key now come from `request.remote_addr` (set by ProxyFix when a proxy is trusted) instead of the client-supplied leftmost `X-Forwarded-For` entry.
+- **TAK client cert/key temp files (2.1):** deleted after the TLS handshake; cleanup deletes only the files it recorded.
+- **TAK TLS trust (3.2):**
+  - The whole P12 CA chain is trusted, not just the first certificate, on the pytak, direct-send and connection-test paths.
+  - pytak falls back to the certifi system bundle when no CA is configured.
+- **Forced password change (3.4):**
+  - Wrong current-password attempts share the login lockout and are audit-logged.
+  - The new password must meet the password policy and differ from the current one.
+- **Custom CoT attributes (3.6):** values over 1,024 characters and names over 64 characters are dropped with a warning; event attribute names are now validated.
+- **Encryption at rest (3.3):**
+  - New `ENC:v2:<salt>:<token>` format with a random 16-byte PBKDF2 salt per process, embedded in the ciphertext.
+  - `ENC:v1` and bare `ENC:` values still decrypt.
+  - Legacy values are re-encrypted at startup, all or nothing.
+- **Security headers (Phase 4 L-1):**
+  - Talisman now applies in every environment; outside production there is no HTTPS redirect and no HSTS.
+  - The session cookie `Secure` flag follows `SESSION_COOKIE_SECURE`; Talisman previously forced it on.
+- **Identity UID (Phase 4 SEC-7/SEC-8):** the suffix comes from `secrets.randbelow`, and the TAK server name in the UID is reduced to `[A-Za-z0-9-]`.
+- **CoT parsing (Phase 4 EFF-8):** UID and timestamp extraction use defusedxml; the stdlib `xml.etree` import is removed.
+- **TAK server detail page:** the sample PyTAK config shows password placeholders, never values.
+
+### Added
+- **Per-TAK-server CA certificate upload:**
+  - New `TakServer.ca_cert` / `ca_cert_filename` columns (migration `add_tak_server_ca_cert`).
+  - Create/edit form input, remove checkbox, filename on the detail page; sent by Test Connection.
+  - JSON API: `ca_cert_base64`, `ca_cert_filename`, `remove_ca_cert`.
+- **Shared CA validator (`services/cert_utils.py`):** accepts PEM (including chains) or DER, 50 KB cap, filename sanitised, always stored as PEM.
+- **`rx_messages_dropped` in TAK worker status.**
+
+### Fixed
+- **Stream CA uploads:** DER files are converted to PEM; rows already stored as raw DER still load.
+- **CoT event times (3.7):**
+  - Plugin timestamps with offsets are converted to UTC instead of having the offset stripped.
+  - The no-timestamp fallback uses UTC instead of local time.
+  - All 25 naive `datetime.now()` calls in the CoT service are timezone-aware.
+- **RX routing (2.4/2.5):**
+  - A fixed 8-worker pool with a 1,000-message drop-oldest buffer replaces unbounded, unreferenced per-message tasks.
+  - Stream lookups are cached for 10 seconds and invalidated on stream create/update/delete.
+- **Outbound WebSocket:** the handshake honours `timeout_seconds`.
+- **TAK server templates:** edit and detail pages reference real model fields; the current-certificate notice, P12 filename and password indicator now render correctly.
+- **Output stats:** writes run off the event loop; counts taken during a write are kept, and a failed write's counts are restored.
+- **app.py:**
+  - The stream startup summary is logged once.
+  - Encryption, connection and Talisman errors are no longer classified as database errors.
+
+### Changed
+- **MQTT:** paho-mqtt callbacks migrated to `CallbackAPIVersion.VERSION2`.
+- **Connection-tester warning:** with no CA it now points to CA upload instead of suggesting verification be disabled.
+- **`_create_pytak_config`:** now synchronous.
+- **CoT extractor:** single regex pass.
+- **Module-level imports:** `math` / `re` moved out of hot functions.
+
+### Removed
+- **Dead mock methods:** `_transmit_events_batch` and `_process_transmission_batches`.
+
+### Internal
+- **New test files:** 18, covering every item above against real dependencies wherever practical:
+  - a real root → intermediate → leaf TLS chain and local TLS servers
+  - real pytak
+  - real SQLAlchemy statement counting
+  - the real login form with CSRF enabled
+- **New warning filters:** paho v1 and aiohttp float-timeout deprecations are now errors under pytest.
+
 ## [v2.2.1] - 2026-10-15
 
 ### Security

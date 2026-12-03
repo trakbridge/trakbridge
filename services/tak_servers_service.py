@@ -32,6 +32,7 @@ import xml.etree.ElementTree as ET
 from configparser import ConfigParser
 from datetime import datetime, timezone
 
+import certifi
 import defusedxml.ElementTree as DefusedET
 import pytak
 
@@ -357,15 +358,18 @@ class TakServerConnectionTester:
 
             # Add TLS configuration if needed
             if server.protocol.lower() == "tls":
+                ca_path = None
                 if cert_result:
                     config_dict["PYTAK_TLS_CLIENT_CERT"] = cert_result["cert_path"]
                     config_dict["PYTAK_TLS_CLIENT_KEY"] = cert_result["key_path"]
+                    ca_path = cert_result["ca_path"]
 
-                    # Set CA file if available for SSL verification
-                    if cert_result["ca_path"]:
-                        config_dict["PYTAK_TLS_CLIENT_CAFILE"] = (
-                            cert_result["ca_path"]
-                        )
+                # pytak trusts only the CA file it is given, so without a
+                # configured CA verify against the system (certifi) bundle,
+                # exactly as the streaming workers do.
+                config_dict["PYTAK_TLS_CLIENT_CAFILE"] = (
+                    ca_path or certifi.where()
+                )
 
                 if not server.verify_ssl:
                     config_dict["PYTAK_TLS_DONT_VERIFY"] = "1"
@@ -463,19 +467,21 @@ class TakServerConnectionTester:
                 key_path = f.name
                 temp_files.append(key_path)
 
-            # Handle CA certificate
+            # Handle CA certificates: the uploaded CA plus the P12's whole
+            # chain (trusting only the first breaks intermediate-issued
+            # server certificates)
             ca_path = None
-            if additional_certificates:
-                ca_cert = additional_certificates[0]
-                ca_pem = ca_cert.public_bytes(
-                    encoding=serialization.Encoding.PEM
+            ca_pem = b"".join(
+                ca.public_bytes(encoding=serialization.Encoding.PEM)
+                for ca in (additional_certificates or [])
+            )
+            uploaded_ca = getattr(server, "ca_cert", None)
+            if uploaded_ca:
+                ca_pem = uploaded_ca + ca_pem
+            if ca_pem:
+                ca_path = TakServerConnectionTester._write_temp_pem(
+                    ca_pem, "tak_ca_", temp_files
                 )
-                with tempfile.NamedTemporaryFile(
-                    suffix=".pem", prefix="tak_ca_", delete=False
-                ) as f:
-                    f.write(ca_pem)
-                    ca_path = f.name
-                    temp_files.append(ca_path)
             else:
                 server_name = (
                     server.name if hasattr(server, "name") else "unknown"
@@ -488,10 +494,9 @@ class TakServerConnectionTester:
                 if hasattr(server, "verify_ssl") and server.verify_ssl:
                     warnings.append(
                         "Certificate does not contain a CA certificate and "
-                        "SSL verification is enabled. The connection will "
-                        "likely fail. Consider disabling SSL verification or "
-                        "using a certificate bundle that includes the CA "
-                        "certificate."
+                        "SSL verification is enabled, so the server will be "
+                        "verified against the system trust store. If the TAK "
+                        "server uses a private CA, upload its CA certificate."
                     )
                 else:
                     warnings.append(
@@ -651,6 +656,16 @@ class TakServerConnectionTester:
                 "error": f"Connection error: {str(e)}",
                 "error_type": "connection",
             }
+
+    @staticmethod
+    def _write_temp_pem(data, prefix, temp_files):
+        """Write PEM bytes to a temp file recorded in temp_files."""
+        with tempfile.NamedTemporaryFile(
+            suffix=".pem", prefix=prefix, delete=False
+        ) as f:
+            temp_files.append(f.name)
+            f.write(data)
+            return f.name
 
     @staticmethod
     def cleanup_temp_files(temp_files):

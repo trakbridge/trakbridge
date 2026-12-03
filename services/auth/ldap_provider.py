@@ -54,12 +54,36 @@ if LDAP3_AVAILABLE:
     import ldap3
     from ldap3 import ALL, SUBTREE, Connection, Server
     from ldap3.core.exceptions import LDAPBindError, LDAPException
+    from ldap3.utils.conv import escape_filter_chars as _ldap3_escape
 else:
     ldap3 = None
+    _ldap3_escape = None
 
 
 # Module-level logger
 logger = get_module_logger(__name__)
+
+
+def escape_filter_chars_safe(value: str) -> str:
+    """Escape LDAP filter metacharacters per RFC 4515.
+
+    Any value that will be interpolated into an LDAP search filter —
+    including the user-supplied login username — must go through this.
+    Without it, metacharacters like ``*``, ``(``, ``)``, ``\\`` and
+    ``NUL`` let an attacker inject arbitrary filter clauses, enumerate
+    users, or bypass authentication (cleanup_spec.md item 1.1).
+
+    Delegates to ``ldap3.utils.conv.escape_filter_chars`` when the
+    ldap3 package is importable (always, in production). The thin
+    wrapper exists so other call sites can reuse one named,
+    greppable helper and so unit tests can target it independently
+    of the full LDAP connection setup.
+    """
+    if _ldap3_escape is None:
+        raise RuntimeError(
+            "ldap3 is not available; LDAP filter escaping cannot run"
+        )
+    return _ldap3_escape(value)
 
 
 class LDAPAuthProvider(BaseAuthenticationProvider):
@@ -597,8 +621,13 @@ class LDAPAuthProvider(BaseAuthenticationProvider):
                     f"Failed to bind for user search: {connection.result}"
                 )
 
-            # Build search filter
-            search_filter = self.user_search_filter.format(username=username)
+            # Build search filter — escape LDAP metacharacters in the
+            # user-supplied username before interpolation. Without this,
+            # a login like `admin)(uid=*` injects a second filter clause
+            # (cleanup_spec.md 1.1).
+            search_filter = self.user_search_filter.format(
+                username=escape_filter_chars_safe(username)
+            )
 
             # Determine attributes to retrieve
             attributes = [

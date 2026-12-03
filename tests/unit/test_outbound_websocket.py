@@ -865,3 +865,45 @@ class TestSchemeValidation:
 
         assert plugin._last_error is not None
         assert "ftp" in plugin._last_error
+
+
+# ===================================================================
+# Connect timeout
+# ===================================================================
+
+
+class TestConnectTimeout:
+    """`timeout_seconds` must bound the WebSocket handshake.
+
+    aiohttp's ``ws_connect(timeout=...)`` only accepts a
+    ``ClientWSTimeout``; anything else is treated as a legacy float and
+    becomes the *close* timeout, leaving the handshake on the session's
+    300-second default.
+    """
+
+    @pytest.mark.asyncio
+    async def test_handshake_to_silent_server_times_out(self):
+        # A real TCP server that accepts and then never answers the
+        # HTTP upgrade request. The handler is released in `finally` so
+        # server.wait_closed() (which waits for handlers) returns.
+        release = asyncio.Event()
+
+        async def _silent(reader, writer):
+            await release.wait()
+            writer.close()
+
+        server = await asyncio.start_server(_silent, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        plugin = _make_plugin({
+            "endpoint_url": f"ws://127.0.0.1:{port}/ws",
+            "message_rules": MINIMAL_RULES,
+            "timeout_seconds": 1,
+        })
+        try:
+            await asyncio.wait_for(plugin._connect(), timeout=5)
+            assert plugin._connected is False
+        finally:
+            release.set()
+            await plugin.cleanup()
+            server.close()
+            await server.wait_closed()

@@ -112,6 +112,7 @@ class TestBuildSslContext:
         """Build a minimal mock stream with a tak_server."""
         tak_server = MagicMock()
         tak_server.cert_p12 = p12_bytes
+        tak_server.ca_cert = None  # No CA uploaded to the TAK server
         tak_server.get_cert_password.return_value = password
 
         stream = MagicMock()

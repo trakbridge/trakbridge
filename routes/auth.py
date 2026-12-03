@@ -36,6 +36,7 @@ from flask import (
     flash,
     g,
     jsonify,
+    make_response,
     redirect,
     render_template,
     request,
@@ -57,6 +58,7 @@ from services.auth import (
     session_only,
 )
 from services.auth.base_provider import AuthenticationResult
+from services.auth.safe_redirect import safe_redirect_url
 
 # Module-level logger
 from services.logging_service import get_module_logger
@@ -80,7 +82,7 @@ def login():
     # Check if already authenticated
     if get_current_user():
         next_url = session.pop("next_url", url_for("main.index"))
-        return redirect(next_url)
+        return redirect(safe_redirect_url(next_url, url_for("main.index")))
 
     auth_manager = get_auth_manager()
     if not auth_manager:
@@ -121,7 +123,7 @@ def _handle_local_login(auth_manager: AuthenticationManager):
 
     # Get request info for session creation
     request_info = {
-        "ip_address": request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr),
+        "ip_address": request.remote_addr,
         "user_agent": request.headers.get("User-Agent", ""),
     }
 
@@ -172,7 +174,7 @@ def _handle_local_login(auth_manager: AuthenticationManager):
 
         # Redirect to next URL or dashboard
         next_url = session.pop("next_url", url_for("main.index"))
-        return redirect(next_url)
+        return redirect(safe_redirect_url(next_url, url_for("main.index")))
     elif response.result == AuthenticationResult.PASSWORD_EXPIRED:
         session["password_change_user_id"] = response.user.id
         logger.info(
@@ -199,7 +201,7 @@ def _handle_ldap_login(auth_manager: AuthenticationManager):
 
     # Get request info for session creation
     request_info = {
-        "ip_address": request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr),
+        "ip_address": request.remote_addr,
         "user_agent": request.headers.get("User-Agent", ""),
     }
 
@@ -237,7 +239,7 @@ def _handle_ldap_login(auth_manager: AuthenticationManager):
 
         # Redirect to next URL or dashboard
         next_url = session.pop("next_url", url_for("main.index"))
-        return redirect(next_url)
+        return redirect(safe_redirect_url(next_url, url_for("main.index")))
     else:
         flash(response.message, "error")
         return redirect(url_for("auth.login"))
@@ -342,9 +344,7 @@ def oidc_callback():
 
             # Get request info for session creation
             request_info = {
-                "ip_address": request.environ.get(
-                    "HTTP_X_FORWARDED_FOR", request.remote_addr
-                ),
+                "ip_address": request.remote_addr,
                 "user_agent": request.headers.get("User-Agent", ""),
                 "provider_session_data": response.session_data,
             }
@@ -367,7 +367,9 @@ def oidc_callback():
 
             # Redirect to next URL or dashboard
             next_url = session.pop("next_url", url_for("main.index"))
-            return redirect(next_url)
+            return redirect(
+                safe_redirect_url(next_url, url_for("main.index"))
+            )
         else:
             flash(response.message, "error")
             return redirect(url_for("auth.login"))
@@ -862,13 +864,21 @@ def admin_reset_password(user_id):
         logger.info(
             f"Admin {current_user.username} reset password for user {user.username}"
         )
-        flash(
-            f'Password reset for "{user.username}". Temporary password: {temp_password}',
-            "warning",
-        )
-        flash("User must change password on next login", "info")
 
-        return redirect(url_for("auth.admin_user_detail", user_id=user.id))
+        # Render the temporary password once, directly in this response.
+        # It must never be flashed: flash messages live in the session
+        # cookie, which is signed but not encrypted. no-store keeps the
+        # page out of browser and proxy caches.
+        response = make_response(
+            render_template(
+                "auth/admin_password_reset.html",
+                user=user,
+                temp_password=temp_password,
+            )
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return response
 
     except Exception as e:
         from database import db
@@ -924,9 +934,35 @@ def force_password_change():
             flash("New passwords do not match", "error")
             return render_template("auth/force_password_change.html", user=user)
 
-        # Verify current password
-        if not user.check_password(current_password):
+        # Verify current password; failures share the login lockout
+        auth_manager = get_auth_manager()
+        result = auth_manager.verify_password_for_change(user, current_password)
+        if result == AuthenticationResult.USER_LOCKED:
+            session.pop("password_change_user_id", None)
+            flash(
+                "Too many failed attempts. Please try again later.", "error"
+            )
+            return redirect(url_for("auth.login"))
+        if result != AuthenticationResult.SUCCESS:
             flash("Current password is incorrect", "error")
+            return render_template("auth/force_password_change.html", user=user)
+
+        if new_password == current_password:
+            flash("New password must be different from the current one", "error")
+            return render_template("auth/force_password_change.html", user=user)
+
+        # Apply the same password policy as /auth/change-password
+        local_provider = auth_manager.providers.get(AuthProvider.LOCAL)
+        if not local_provider:
+            flash("Local authentication is not available", "error")
+            return render_template("auth/force_password_change.html", user=user)
+        violations = local_provider.validate_password(new_password)
+        if violations:
+            flash(
+                "New password does not meet the password policy: "
+                + "; ".join(violations),
+                "error",
+            )
             return render_template("auth/force_password_change.html", user=user)
 
         # Change password and clear any forced-change flag
@@ -947,9 +983,7 @@ def force_password_change():
         auth_manager = get_auth_manager()
         if auth_manager:
             request_info = {
-                "ip_address": request.environ.get(
-                    "HTTP_X_FORWARDED_FOR", request.remote_addr
-                ),
+                "ip_address": request.remote_addr,
                 "user_agent": request.headers.get("User-Agent", ""),
             }
 

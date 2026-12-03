@@ -152,7 +152,9 @@ class _MqttSubscriber:
 
     def start(self):
         import paho.mqtt.client as paho_mqtt
-        self._client = paho_mqtt.Client(client_id="e2e-subscriber")
+        self._client = paho_mqtt.Client(
+            paho_mqtt.CallbackAPIVersion.VERSION2, client_id="e2e-subscriber"
+        )
 
         def on_message(client, userdata, msg):
             self.received.append(msg)

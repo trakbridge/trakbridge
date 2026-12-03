@@ -192,7 +192,19 @@ markers = [
 
 # Warning filters
 filterwarnings = [
+    # Fail on deprecations this codebase has already migrated away from,
+    # so they cannot silently return.
+    "error:Callback API version 1 is deprecated:DeprecationWarning",
+    "error:parameter 'timeout' of type 'float' is deprecated:DeprecationWarning",
     "ignore::DeprecationWarning:pyasn1.*",
+    # ldap3 2.9.1 (its final release) imports pyasn1 names that pyasn1
+    # 0.6 deprecated. The warning is attributed to the importing ldap3
+    # module, so it must be matched there. Nothing to fix on our side.
+    "ignore:tagMap is deprecated:DeprecationWarning:ldap3.utils.asn1",
+    "ignore:typeMap is deprecated:DeprecationWarning:ldap3.utils.asn1",
+    # pytak's get_ssl_ctx() sets ssl.OP_NO_TLSv1/OP_NO_TLSv1_1 on every
+    # TLS client context. Upstream code; the context it builds is fine.
+    "ignore:ssl.OP_NO_SSL\\*/ssl.OP_NO_TLS\\* options are deprecated:DeprecationWarning:pytak.client_functions",
     "ignore::DeprecationWarning:aiohttp.*",
     "ignore:enable_cleanup_closed ignored:DeprecationWarning:aiohttp.*",
     "ignore::sqlalchemy.exc.LegacyAPIWarning",  # Ignore SQLAlchemy legacy API warnings

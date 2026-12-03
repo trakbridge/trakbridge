@@ -360,7 +360,10 @@ class OutboundMQTT(BaseOutputPlugin):
 
         host, port, use_tls = self._parse_mqtt_url(broker_url)
 
-        client = paho_mqtt.Client(client_id=client_id or None)
+        client = paho_mqtt.Client(
+            paho_mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id or None,
+        )
 
         if username:
             client.username_pw_set(username, password)
@@ -370,19 +373,24 @@ class OutboundMQTT(BaseOutputPlugin):
             ssl_ctx = build_ssl_context(ca_source, self.stream)
             client.tls_set_context(ssl_ctx)
 
-        def on_connect(client, userdata, flags, rc):
-            if rc == 0:
+        def on_connect(client, userdata, flags, reason_code, properties):
+            if not reason_code.is_failure:
                 self._connected = True
                 logger.info("outbound_mqtt: connected to %s:%s", host, port)
             else:
                 self._connected = False
-                logger.error("outbound_mqtt: connection failed rc=%s", rc)
+                logger.error(
+                    "outbound_mqtt: connection failed rc=%s", reason_code
+                )
 
-        def on_disconnect(client, userdata, rc):
+        def on_disconnect(
+            client, userdata, disconnect_flags, reason_code, properties
+        ):
             self._connected = False
-            if rc != 0:
+            if reason_code.is_failure:
                 logger.warning(
-                    "outbound_mqtt: unexpected disconnect (rc=%s), paho will reconnect", rc
+                    "outbound_mqtt: unexpected disconnect (rc=%s), paho will reconnect",
+                    reason_code,
                 )
 
         client.on_connect = on_connect
@@ -578,11 +586,14 @@ class OutboundMQTT(BaseOutputPlugin):
         result = {"connected": False}
         event = asyncio.Event()
 
-        def on_connect(client, userdata, flags, rc):
-            result["connected"] = rc == 0
+        def on_connect(client, userdata, flags, reason_code, properties):
+            result["connected"] = not reason_code.is_failure
             event.set()
 
-        client = paho_mqtt.Client(client_id="trakbridge-test")
+        client = paho_mqtt.Client(
+            paho_mqtt.CallbackAPIVersion.VERSION2,
+            client_id="trakbridge-test",
+        )
         client.on_connect = on_connect
 
         username = self.config.get("username", "") or ""

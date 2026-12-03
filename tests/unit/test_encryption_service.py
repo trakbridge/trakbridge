@@ -94,7 +94,7 @@ class TestEncryptionServiceMasterKey:
 
         # Should be encrypted
         assert encrypted != plaintext
-        assert encrypted.startswith("ENC:v1:")
+        assert encrypted.startswith("ENC:v2:")
 
         # Decryption should recover plaintext
         decrypted = service.decrypt_value(encrypted)

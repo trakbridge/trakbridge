@@ -173,6 +173,17 @@
                                 <h6><i class="fas fa-info-circle"></i> Certificate Information</h6>
                                 <div id="cert_details"></div>
                             </div>
+
+                            <div class="mb-3">
+                                <label for="ca_cert_file" class="form-label">
+                                    <i class="fas fa-shield-alt"></i> CA Certificate (PEM/DER)
+                                </label>
+                                <input type="file" class="form-control" id="ca_cert_file" name="ca_cert_file"
+                                       accept=".crt,.pem,.cer,.der">
+                                <div class="form-text">
+                                    <i class="fas fa-info-circle"></i> Optional: the TAK server's CA certificate or chain. Needed when the server uses a private CA that is not included in the client certificate.
+                                </div>
+                            </div>
                         </div>
                     </div>
 
@@ -406,12 +417,28 @@ function testServerConfig() {
             }
             
             // Send test request
-            sendTestRequest(formData, button, originalContent);
+            withCaCert(formData, () => sendTestRequest(formData, button, originalContent));
         };
         reader.readAsArrayBuffer(file);
     } else {
-        // Send test request without certificate
-        sendTestRequest(formData, button, originalContent);
+        // Send test request without client certificate
+        withCaCert(formData, () => sendTestRequest(formData, button, originalContent));
+    }
+}
+
+// Attach the selected CA certificate (if any) to a connection test payload
+function withCaCert(formData, send) {
+    const caFile = document.getElementById('ca_cert_file');
+    if (caFile && caFile.files.length > 0) {
+        const reader = new FileReader();
+        reader.onload = function(e) {
+            formData.ca_cert = btoa(String.fromCharCode(...new Uint8Array(e.target.result)));
+            formData.ca_cert_filename = caFile.files[0].name;
+            send();
+        };
+        reader.readAsArrayBuffer(caFile.files[0]);
+    } else {
+        send();
     }
 }
 
