@@ -2,7 +2,7 @@
 
 ## Version 2.3.0 - Security Cleanup, Private-CA TAK Servers & Random Encryption Salts
 
-**Release Date:** TBD
+**Release Date:** December 03, 2026
 **Focus: Clearing the full cleanup_spec security backlog: LDAP injection, open redirect, spoofable client IPs and TAK TLS trust. Plus per-TAK-server CA upload, random PBKDF2 salts with an automatic one-way migration, security headers in every environment, and true-UTC CoT times**
 
 TrakBridge 2.3.0 works through every open item in the internal cleanup review, from the critical authentication findings down to the low-priority efficiency items. It also adds one operator-facing feature: you can upload a CA certificate for a TAK server, so servers on a private CA can be verified without turning verification off.
