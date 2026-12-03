@@ -18,11 +18,9 @@ import logging
 import os
 import signal
 import sys
-import tempfile
 import threading
 import time
 from datetime import datetime as dt
-from pathlib import Path
 from typing import Optional
 
 # Third-party imports
@@ -445,50 +443,6 @@ def create_app(config_name=None):
             "exempted below and tb_pat_ bearer requests bypass CSRF"
         )
 
-        # Add security headers in every environment; talisman_options
-        # relaxes HTTPS redirects and HSTS outside production
-        try:
-            from flask_talisman import Talisman
-        except ImportError:
-            logger.warning(
-                "flask-talisman not installed. Security headers disabled. "
-                "Install with: pip install flask-talisman"
-            )
-            Talisman = None
-
-        if Talisman:
-            is_production = config_instance.environment == "production"
-
-            # Determine if we should force HTTPS:
-            # - If behind reverse proxy (nginx), it handles SSL termination
-            # - User can explicitly disable via FORCE_HTTPS=false
-            force_https_config = getattr(config_instance, "FORCE_HTTPS", True)
-            force_https = force_https_config and not proxy_trusted
-
-            options = talisman_options(
-                config_instance.environment,
-                force_https=force_https,
-                session_cookie_secure=app.config["SESSION_COOKIE_SECURE"],
-            )
-            Talisman(app, **options)
-
-            if is_production and not force_https:
-                if not force_https_config:
-                    logger.warning(
-                        "HTTPS forcing disabled by FORCE_HTTPS=false. "
-                        "This is NOT recommended for public deployments!"
-                    )
-                elif proxy_trusted:
-                    logger.info(
-                        "HTTPS forcing disabled - reverse proxy handles SSL"
-                    )
-            logger.info(
-                f"Security headers enabled (Talisman, "
-                f"environment={config_instance.environment}, "
-                f"force_https={options['force_https']}, "
-                f"hsts={options['strict_transport_security']})"
-            )
-
     except Exception as db_init_error:
         from utils.database_error_formatter import (
             create_database_exception,
@@ -499,6 +453,50 @@ def create_app(config_name=None):
         db_error = create_database_exception(db_init_error)
         logger.error(f"Failed to initialize database extensions: {db_error}")
         raise db_error
+
+    # Add security headers in every environment; talisman_options
+    # relaxes HTTPS redirects and HSTS outside production
+    try:
+        from flask_talisman import Talisman
+    except ImportError:
+        logger.warning(
+            "flask-talisman not installed. Security headers disabled. "
+            "Install with: pip install flask-talisman"
+        )
+        Talisman = None
+
+    if Talisman:
+        is_production = config_instance.environment == "production"
+
+        # Determine if we should force HTTPS:
+        # - If behind reverse proxy (nginx), it handles SSL termination
+        # - User can explicitly disable via FORCE_HTTPS=false
+        force_https_config = getattr(config_instance, "FORCE_HTTPS", True)
+        force_https = force_https_config and not proxy_trusted
+
+        options = talisman_options(
+            config_instance.environment,
+            force_https=force_https,
+            session_cookie_secure=app.config["SESSION_COOKIE_SECURE"],
+        )
+        Talisman(app, **options)
+
+        if is_production and not force_https:
+            if not force_https_config:
+                logger.warning(
+                    "HTTPS forcing disabled by FORCE_HTTPS=false. "
+                    "This is NOT recommended for public deployments!"
+                )
+            elif proxy_trusted:
+                logger.info(
+                    "HTTPS forcing disabled - reverse proxy handles SSL"
+                )
+        logger.info(
+            f"Security headers enabled (Talisman, "
+            f"environment={config_instance.environment}, "
+            f"force_https={options['force_https']}, "
+            f"hsts={options['strict_transport_security']})"
+        )
 
     # Configure scoped sessions for thread safety
     with app.app_context():
@@ -515,8 +513,6 @@ def create_app(config_name=None):
         db.Model.metadata.create_all(bind=db.engine, checkfirst=True)
 
         # Initialize stream manager and attach to Flask app
-        from services.stream_manager import StreamManager
-
         app.stream_manager = StreamManager(app_context_factory=app_context_factory)
 
         # Initialize plugin manager and attach to Flask app
@@ -529,12 +525,11 @@ def create_app(config_name=None):
         # Reconcile the installed-plugin registry with the filesystem
         # (grandfathers manually placed plugins into whitelist + DB)
         try:
-            with app.app_context():
-                from services.plugin_admin_service import sync_plugin_registry
+            from services.plugin_admin_service import sync_plugin_registry
 
-                sync_plugin_registry()
-                app.plugin_manager.reload_plugin_config()
-                app.plugin_manager.load_external_plugins()
+            sync_plugin_registry()
+            app.plugin_manager.reload_plugin_config()
+            app.plugin_manager.load_external_plugins()
         except Exception as e:
             logger.warning(f"Plugin registry sync failed (non-fatal): {e}")
 
@@ -1065,16 +1060,16 @@ def start_active_streams():
                 )
                 failed_count += 1
 
-            # Log final results for single worker deployment
-            logger.info("=" * 50)
-            logger.info("Stream Startup Results:")
-            logger.info(f"Started: {started_count}")
-            logger.info(f" Failed: {failed_count}")
-            logger.info(f"  Total: {len(active_streams)}")
-            logger.info(
-                f"Success Rate: {(started_count / len(active_streams) * 100):.1f}%"
-            )
-            logger.info("=" * 50)
+        # Log final results for single worker deployment
+        logger.info("=" * 50)
+        logger.info("Stream Startup Results:")
+        logger.info(f"Started: {started_count}")
+        logger.info(f" Failed: {failed_count}")
+        logger.info(f"  Total: {len(active_streams)}")
+        logger.info(
+            f"Success Rate: {(started_count / len(active_streams) * 100):.1f}%"
+        )
+        logger.info("=" * 50)
 
         add_startup_progress(
             f"Stream startup complete: {started_count} started, {failed_count} failed"
@@ -1366,29 +1361,18 @@ def setup_error_handlers(app):
         """Handle uncaught exceptions"""
         logging.error(f"Unhandled exception: {e}", exc_info=True)
 
-        # Check if this is a raw database exception that should be converted
-        exception_type = type(e).__name__
-        exception_str = str(e).lower()
+        # Check if this is a raw database exception that should be converted.
+        # Classify by exception class: name and message substrings misfiled
+        # errors such as EncryptionDataError or TAK "connection" failures.
+        from sqlalchemy.exc import SQLAlchemyError
 
-        if any(
-            db_indicator in exception_str
-            for db_indicator in [
-                "psycopg2",
-                "mysql",
-                "sqlite",
-                "sqlalchemy",
-                "database",
-                "connection",
-            ]
-        ) or any(
-            db_type in exception_type.lower()
-            for db_type in [
-                "operational",
-                "integrity",
-                "programming",
-                "data",
-                "internal",
-            ]
+        exception_module = type(e).__module__.split(".")[0]
+        if isinstance(e, SQLAlchemyError) or exception_module in (
+            "sqlite3",
+            "psycopg2",
+            "pymysql",
+            "MySQLdb",
+            "mysql",
         ):
             # This looks like a database error - convert it to user-friendly format
             from utils.database_error_formatter import (
