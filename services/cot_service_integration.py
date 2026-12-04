@@ -24,14 +24,17 @@ Created: 2025-09-17
 
 import asyncio
 import logging
+import math
 import os
+import re
+import secrets
 import ssl
 import tempfile
 import time
 import yaml
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from defusedxml import ElementTree as DefusedET
 from lxml import etree
 from services.circuit_breaker import CircuitOpenError
 from services.logging_service import get_module_logger
@@ -42,6 +45,24 @@ from services.device_state_manager import DeviceStateManager
 # Cryptography imports for P12 certificate handling
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
+
+
+class _StreamRoute:
+    """
+    Plain-value snapshot of a stream that receives CoT from a TAK server.
+
+    Cached per TAK server so the RX path does not query the database for
+    every received message. Holds no ORM state, so it is safe to keep
+    across app contexts and sessions.
+    """
+
+    __slots__ = ("id", "name", "plugin_type", "is_active")
+
+    def __init__(self, id: int, name: str, plugin_type: str, is_active: bool):
+        self.id = id
+        self.name = name
+        self.plugin_type = plugin_type
+        self.is_active = is_active
 
 
 class _TxSummary:
@@ -215,6 +236,31 @@ logger = get_module_logger(__name__)
 # per-phase breakdown (db/config/connect/cleanup) for field diagnosis.
 SLOW_PROBE_WARN_SECONDS = 5.0
 
+# RX routing: CoT received from a TAK server is routed to output plugins
+# by a fixed pool of workers per connection, fed by a bounded buffer.
+# When the buffer is full the oldest waiting message is dropped (newest
+# positions matter most) and counted.
+RX_ROUTING_WORKERS = 8
+RX_ROUTING_BUFFER_SIZE = 1000
+# On a clean connection close, how long buffered messages may take to
+# finish routing before the pool is stopped.
+RX_ROUTING_DRAIN_SECONDS = 5.0
+# Minimum spacing between "dropped messages" warnings per connection.
+RX_DROP_WARN_INTERVAL_SECONDS = 60.0
+
+# Streams routed for each TAK server are cached for this long. Stream
+# create/update/delete also clears the cache via invalidate_plugin_cache.
+STREAM_ROUTE_CACHE_TTL_SECONDS = 10.0
+
+# Custom CoT attributes come from plugin (sometimes external) data. Values
+# and names longer than these are dropped, with a warning, rather than
+# truncated: a cut-off icon path or symbol code would be silently wrong.
+MAX_COT_ATTRIB_LENGTH = 1024
+MAX_COT_ATTRIB_NAME_LENGTH = 64
+
+# One complete <event>...</event> block in a received byte stream
+_COT_EVENT_RE = re.compile(rb"<event\b[^>]*>.*?</event>", re.DOTALL)
+
 
 class QueuedCOTService:
     """
@@ -247,7 +293,7 @@ class QueuedCOTService:
         if not _bypass_singleton_check and QueuedCOTService._instance is not None:
             error_msg = (
                 f"QueuedCOTService is a singleton. Use get_cot_service() instead of direct instantiation. "
-                f"Existing instance: {id(QueuedCOTService._instance)}, attempted at {datetime.now()}"
+                f"Existing instance: {id(QueuedCOTService._instance)}, attempted at {datetime.now(timezone.utc)}"
             )
             logger.error(f"Singleton violation detected: {error_msg}")
             logger.debug(
@@ -278,13 +324,26 @@ class QueuedCOTService:
         # Cache for output plugin instances (persistent connections)
         self._output_plugin_cache: Dict[int, Any] = {}  # stream_id -> plugin_instance
 
+        # tak_server_id -> (fetched_at monotonic, streams routed for it).
+        # Cleared by invalidate_plugin_cache; entries expire after
+        # STREAM_ROUTE_CACHE_TTL_SECONDS.
+        self._stream_route_cache: Dict[int, Tuple[float, List[_StreamRoute]]] = {}
+
+        # Serialises first-time plugin creation per stream, so concurrent
+        # RX routing workers do not each build and start their own instance.
+        self._plugin_init_locks: Dict[int, asyncio.Lock] = {}
+
+        # tak_server_id -> received CoT messages dropped because the RX
+        # routing buffer was full (oldest dropped first).
+        self._rx_dropped: Dict[int, int] = {}
+
         # In-memory stats tracking for output plugins (periodically flushed to DB)
         self._output_stats: Dict[int, int] = {}  # stream_id -> message_count
         self._stats_last_flush: Dict[int, datetime] = {}  # stream_id -> last_flush_time
         self._stats_flush_interval = 30  # Flush stats every 30 seconds
         self._stats_max_entries = 1000  # Prevent unbounded growth
         self._stats_cleanup_interval = 300  # 5 minutes
-        self._last_stats_cleanup = datetime.now()
+        self._last_stats_cleanup = datetime.now(timezone.utc)
 
         # Configuration tracking for change detection
         self.last_config_hash = None
@@ -332,9 +391,9 @@ class QueuedCOTService:
         actual_batch_size = self.queue_manager.config.get("batch_size", "not set")
         logger.info(f"QueueManager created with batch_size: {actual_batch_size}")
 
-        logger.debug(f"COT Service singleton instance created at {datetime.now()}")
+        logger.debug(f"COT Service singleton instance created at {datetime.now(timezone.utc)}")
         logger.debug(
-            f"Singleton instance tracking: _instance set to {id(self)} at {datetime.now()}"
+            f"Singleton instance tracking: _instance set to {id(self)} at {datetime.now(timezone.utc)}"
         )
         logger.info("COT Service initialised with queue management integration")
 
@@ -894,33 +953,10 @@ class QueuedCOTService:
                 # Validate and clean location data first
                 cleaned_location = QueuedCOTService._validate_location_data(location)
 
-                # Parse timestamp - ensure we get a proper datetime object
-                if "timestamp" in cleaned_location and cleaned_location["timestamp"]:
-                    if isinstance(cleaned_location["timestamp"], str):
-                        try:
-                            event_time = datetime.fromisoformat(
-                                cleaned_location["timestamp"].replace("Z", "+00:00")
-                            )
-                            # Remove timezone info to avoid issues
-                            if event_time.tzinfo is not None:
-                                event_time = event_time.replace(tzinfo=None)
-                        except (ValueError, TypeError) as e:
-                            logger.warning(
-                                f"Invalid timestamp format: {cleaned_location['timestamp']}, error: {e}"
-                            )
-                            event_time = datetime.now()
-                    elif isinstance(cleaned_location["timestamp"], datetime):
-                        event_time = cleaned_location["timestamp"]
-                        # Remove timezone info to avoid issues
-                        if event_time.tzinfo is not None:
-                            event_time = event_time.replace(tzinfo=None)
-                    else:
-                        logger.warning(
-                            f"Unexpected timestamp type: {type(cleaned_location['timestamp'])}"
-                        )
-                        event_time = datetime.now()
-                else:
-                    event_time = datetime.now()
+                # Parse timestamp - always an aware UTC datetime
+                event_time = QueuedCOTService._event_time_utc(
+                    cleaned_location.get("timestamp")
+                )
 
                 # Determine COT type
                 if cot_type_mode == "per_point":
@@ -1062,8 +1098,6 @@ class QueuedCOTService:
             )
 
             # Split locations into chunks for concurrent processing
-            import math
-
             chunk_size = max(1, math.ceil(len(locations) / max_concurrent_tasks))
             chunks = [
                 locations[i : i + chunk_size]
@@ -1240,7 +1274,7 @@ class QueuedCOTService:
                 logger.debug("Captured event loop for sync cleanup operations")
 
             logger.debug(
-                f"Starting worker for TAK server {tak_server.name} (ID: {tak_server_id}) at {datetime.now()}"
+                f"Starting worker for TAK server {tak_server.name} (ID: {tak_server_id}) at {datetime.now(timezone.utc)}"
             )
             logger.debug(
                 f"Worker creation context: total_existing_workers={len(self.workers)}, singleton_instance_id={id(self)}"
@@ -1326,7 +1360,7 @@ class QueuedCOTService:
                     f"Transmission worker started for TAK server {tak_server.name}"
                 )
                 logger.debug(
-                    f"Worker thread started: server_id={tak_server_id}, server_name={tak_server.name}, timestamp={datetime.now()}"
+                    f"Worker thread started: server_id={tak_server_id}, server_name={tak_server.name}, timestamp={datetime.now(timezone.utc)}"
                 )
 
                 # Create PyTAK connection (reusing existing logic). The
@@ -1591,17 +1625,17 @@ class QueuedCOTService:
                 f"{tak_server.name}: {exc}"
             )
             return
-        last_identity_send = datetime.now()
+        last_identity_send = datetime.now(timezone.utc)
 
         while self._running:
             try:
                 # Periodic identity heartbeat keeps the subscription alive
                 # but is NOT what stamps it (the connect-time send above is).
                 if (
-                    datetime.now() - last_identity_send
+                    datetime.now(timezone.utc) - last_identity_send
                 ).total_seconds() >= IDENTITY_INTERVAL_SECONDS:
                     await self._send_identity_heartbeat(writer, tak_server, "heartbeat")
-                    last_identity_send = datetime.now()
+                    last_identity_send = datetime.now(timezone.utc)
 
                 # Flush any pending TX summary (so low-rate streams still get
                 # periodic visibility instead of holding stats forever).
@@ -1705,6 +1739,37 @@ class QueuedCOTService:
         """
         logger.info(f"RX worker started for TAK server {tak_server_id}")
 
+        # Bounded routing pool for this connection (cleanup_spec 2.4)
+        routing_queue: asyncio.Queue = asyncio.Queue(
+            maxsize=RX_ROUTING_BUFFER_SIZE
+        )
+        routing_workers = [
+            asyncio.create_task(
+                self._rx_routing_worker(tak_server_id, routing_queue),
+                name=f"rx-route-{tak_server_id}-{n}",
+            )
+            for n in range(RX_ROUTING_WORKERS)
+        ]
+        drop_window = {"count": 0, "last_warned": 0.0}
+        cancelled = False
+
+        try:
+            await self._rx_read_loop(
+                tak_server_id, reader, routing_queue, drop_window
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            await self._stop_rx_routing_pool(
+                tak_server_id, routing_queue, routing_workers, drain=not cancelled
+            )
+            logger.info(f"RX worker stopped for TAK server {tak_server_id}")
+
+    async def _rx_read_loop(
+        self, tak_server_id: int, reader, routing_queue, drop_window
+    ):
+        """Read CoT from the TAK server and hand each message to the pool."""
         buffer = b""
         MAX_BUFFER_SIZE = 1024 * 1024  # 1MB limit
 
@@ -1746,15 +1811,16 @@ class QueuedCOTService:
                         logger.warning("Dropped malicious-looking CoT message")
                         continue
 
-                    # Fire and forget - don't block reading
-                    asyncio.create_task(
-                        self._route_cot_to_plugins(cot_xml, tak_server_id)
+                    # Hand off to the routing pool; never blocks reading
+                    self._enqueue_for_routing(
+                        tak_server_id, routing_queue, cot_xml, drop_window
                     )
 
             except asyncio.TimeoutError:
                 continue  # Keep alive
             except asyncio.CancelledError:
-                break
+                # Let _rx_worker stop the routing pool without draining
+                raise
             except ssl.SSLError as e:
                 consecutive_errors += 1
                 logger.error(
@@ -1783,7 +1849,70 @@ class QueuedCOTService:
                     backoff_delay * RX_BACKOFF_MULTIPLIER, RX_BACKOFF_MAX
                 )
 
-        logger.info(f"RX worker stopped for TAK server {tak_server_id}")
+
+    def _enqueue_for_routing(
+        self, tak_server_id: int, routing_queue, cot_xml: bytes, drop_window
+    ) -> None:
+        """Buffer a received message for the routing pool.
+
+        When the buffer is full the oldest waiting message is discarded:
+        for live positions the newest data matters most. Drops are
+        counted per TAK server and reported in a rate-limited warning.
+        """
+        if routing_queue.full():
+            try:
+                routing_queue.get_nowait()
+                routing_queue.task_done()
+            except asyncio.QueueEmpty:
+                pass
+            self._rx_dropped[tak_server_id] = (
+                self._rx_dropped.get(tak_server_id, 0) + 1
+            )
+            drop_window["count"] += 1
+            now = time.monotonic()
+            if now - drop_window["last_warned"] >= RX_DROP_WARN_INTERVAL_SECONDS:
+                logger.warning(
+                    f"RX routing for TAK server {tak_server_id} is saturated: "
+                    f"dropped {drop_window['count']} oldest message(s) "
+                    f"(total {self._rx_dropped[tak_server_id]})"
+                )
+                drop_window["count"] = 0
+                drop_window["last_warned"] = now
+        routing_queue.put_nowait(cot_xml)
+
+    async def _rx_routing_worker(self, tak_server_id: int, routing_queue):
+        """One of RX_ROUTING_WORKERS tasks routing buffered CoT to plugins."""
+        while True:
+            cot_xml = await routing_queue.get()
+            try:
+                await self._route_cot_to_plugins(cot_xml, tak_server_id)
+            except Exception as e:
+                logger.error(
+                    f"Error routing CoT from TAK server {tak_server_id}: {e}"
+                )
+            finally:
+                routing_queue.task_done()
+
+    async def _stop_rx_routing_pool(
+        self, tak_server_id: int, routing_queue, workers, drain: bool
+    ) -> None:
+        """Stop the routing pool, first letting buffered messages finish
+        (up to RX_ROUTING_DRAIN_SECONDS) unless the RX worker was cancelled.
+        """
+        if drain:
+            try:
+                await asyncio.wait_for(
+                    routing_queue.join(), timeout=RX_ROUTING_DRAIN_SECONDS
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"RX routing for TAK server {tak_server_id} did not drain "
+                    f"within {RX_ROUTING_DRAIN_SECONDS}s; "
+                    f"discarding {routing_queue.qsize()} buffered message(s)"
+                )
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
 
     def _extract_cot_messages(self, buffer: bytes) -> Tuple[List[bytes], bytes]:
         """
@@ -1797,22 +1926,15 @@ class QueuedCOTService:
         Returns:
             (complete_messages, remaining_buffer)
         """
-        import re
-
         messages = []
-        pattern = rb"<event\b[^>]*>.*?</event>"
+        last_match_end = 0
 
-        for match in re.finditer(pattern, buffer, re.DOTALL):
+        # One pass: collect messages and note where the last one ends
+        for match in _COT_EVENT_RE.finditer(buffer):
             messages.append(match.group(0))
+            last_match_end = match.end()
 
-        if messages:
-            # Find position after last complete message
-            last_match_end = list(re.finditer(pattern, buffer, re.DOTALL))[-1].end()
-            remaining = buffer[last_match_end:]
-        else:
-            remaining = buffer
-
-        return messages, remaining
+        return messages, buffer[last_match_end:]
 
     def _is_malicious_xml(self, cot_xml: bytes) -> bool:
         """
@@ -1838,6 +1960,98 @@ class QueuedCOTService:
 
         return False
 
+    async def _get_stream_routes(self, tak_server_id: int) -> List[_StreamRoute]:
+        """Streams that receive CoT from this TAK server, cached briefly.
+
+        Served from ``_stream_route_cache`` when fresh; otherwise loaded
+        off the event loop. ``invalidate_plugin_cache`` clears the cache
+        whenever a stream changes.
+        """
+        cached = self._stream_route_cache.get(tak_server_id)
+        now = time.monotonic()
+        if cached and now - cached[0] < STREAM_ROUTE_CACHE_TTL_SECONDS:
+            return cached[1]
+
+        routes = await asyncio.get_running_loop().run_in_executor(
+            None, QueuedCOTService._load_stream_routes, tak_server_id
+        )
+        self._stream_route_cache[tak_server_id] = (time.monotonic(), routes)
+        return routes
+
+    @staticmethod
+    def _load_stream_routes(tak_server_id: int) -> List[_StreamRoute]:
+        """Query the streams for a TAK server (runs in an executor thread)."""
+        from models.stream import Stream
+        from sqlalchemy import or_
+        import app as flask_app
+
+        with flask_app.app.app_context():
+            # Match streams via either the legacy single-server FK or the
+            # stream_tak_servers junction table (2.0.0 many-to-many). Without
+            # the junction-side clause, multi-server streams drop every event
+            # from any TAK server that isn't referenced by the legacy FK.
+            streams = Stream.query.filter(
+                or_(
+                    Stream.tak_server_id == tak_server_id,
+                    Stream.tak_servers.any(id=tak_server_id),
+                )
+            ).all()
+            return [
+                _StreamRoute(s.id, s.name, s.plugin_type, s.is_active)
+                for s in streams
+            ]
+
+    async def _create_output_plugin(self, stream: _StreamRoute, plugin_manager):
+        """Build, start and cache the output plugin for a stream.
+
+        Must be called inside an app context while holding the stream's
+        ``_plugin_init_locks`` entry. The plugin is cached only after
+        ``start()`` succeeds, so no other worker can use it half-started.
+        Returns None when the stream has no usable output plugin.
+        """
+        from plugins.base_plugin import BaseOutputPlugin
+        from models.stream import Stream
+
+        stream_row = Stream.query.filter_by(id=stream.id).first()
+        if stream_row is None:
+            logger.debug(f"Stream {stream.id} no longer exists")
+            return None
+
+        # Create new plugin instance
+        plugin = plugin_manager.get_plugin(
+            stream.plugin_type, stream_row.get_plugin_config()
+        )
+
+        if not plugin:
+            logger.debug(f"No plugin instance for {stream.plugin_type}")
+            return None
+
+        # Check if plugin is an output plugin (inherits from BaseOutputPlugin)
+        if not isinstance(plugin, BaseOutputPlugin):
+            logger.debug(
+                f"Plugin {stream.plugin_type} is not an output plugin, skipping"
+            )
+            return None  # Skip GPS plugins
+
+        # Call start() if the plugin has it (for persistent connections)
+        if hasattr(plugin, "start") and callable(getattr(plugin, "start")):
+            try:
+                await plugin.start()
+                logger.info(
+                    f"Initialized output plugin {stream.plugin_type} for stream {stream.name}"
+                )
+            except Exception as e:
+                logger.error(
+                    f"Failed to start plugin {stream.plugin_type}: {e}",
+                    exc_info=True,
+                )
+                return None
+
+        # Cache the plugin instance
+        self._output_plugin_cache[stream.id] = plugin
+        logger.debug(f"Cached new plugin instance for stream {stream.id}")
+        return plugin
+
     async def _route_cot_to_plugins(self, cot_xml: bytes, tak_server_id: int):
         """
         Route CoT message to all output plugins for this TAK server.
@@ -1847,9 +2061,6 @@ class QueuedCOTService:
             tak_server_id: TAK server identifier
         """
         from plugins.plugin_manager import get_plugin_manager
-        from plugins.base_plugin import BaseOutputPlugin
-        from models.stream import Stream
-        from sqlalchemy import or_
         import app as flask_app
 
         try:
@@ -1865,25 +2076,16 @@ class QueuedCOTService:
             except Exception:
                 pass  # If parsing fails, let the message through for plugins to handle
 
+            # Streams for this TAK server come from a short-lived cache
+            # (cleanup_spec 2.5); the database is only queried on a miss.
+            streams = await self._get_stream_routes(tak_server_id)
+            logger.debug(
+                f"Found {len(streams)} streams for TAK server {tak_server_id}"
+            )
+
             # Ensure we're in an app context for database access
             # Use the global app instance from app.py
             with flask_app.app.app_context():
-                # Match streams via either the legacy single-server FK or the
-                # stream_tak_servers junction table (2.0.0 many-to-many). Without
-                # the junction-side clause, multi-server streams drop every event
-                # from any TAK server that isn't referenced by the legacy FK.
-                streams = (
-                    Stream.query.filter(
-                        or_(
-                            Stream.tak_server_id == tak_server_id,
-                            Stream.tak_servers.any(id=tak_server_id),
-                        )
-                    ).all()
-                )
-                logger.debug(
-                    f"Found {len(streams)} streams for TAK server {tak_server_id}"
-                )
-
                 plugin_manager = get_plugin_manager()
 
                 for stream in streams:
@@ -1899,51 +2101,25 @@ class QueuedCOTService:
                     )
 
                     # Check if we have a cached plugin instance
-                    if stream.id in self._output_plugin_cache:
-                        plugin = self._output_plugin_cache[stream.id]
+                    plugin = self._output_plugin_cache.get(stream.id)
+                    if plugin is not None:
                         logger.debug(
                             f"Using cached plugin instance for stream {stream.id}"
                         )
                     else:
-                        # Create new plugin instance
-                        plugin = plugin_manager.get_plugin(
-                            stream.plugin_type, stream.get_plugin_config()
+                        # RX routing workers run concurrently: only one may
+                        # create and start the plugin for a given stream.
+                        lock = self._plugin_init_locks.setdefault(
+                            stream.id, asyncio.Lock()
                         )
-
-                        if not plugin:
-                            logger.debug(f"No plugin instance for {stream.plugin_type}")
+                        async with lock:
+                            plugin = self._output_plugin_cache.get(stream.id)
+                            if plugin is None:
+                                plugin = await self._create_output_plugin(
+                                    stream, plugin_manager
+                                )
+                        if plugin is None:
                             continue
-
-                        # Check if plugin is an output plugin (inherits from BaseOutputPlugin)
-                        if not isinstance(plugin, BaseOutputPlugin):
-                            logger.debug(
-                                f"Plugin {stream.plugin_type} is not an output plugin, skipping"
-                            )
-                            continue  # Skip GPS plugins
-
-                        # Cache the plugin instance
-                        self._output_plugin_cache[stream.id] = plugin
-                        logger.debug(
-                            f"Cached new plugin instance for stream {stream.id}"
-                        )
-
-                        # Call start() if the plugin has it (for persistent connections)
-                        if hasattr(plugin, "start") and callable(
-                            getattr(plugin, "start")
-                        ):
-                            try:
-                                await plugin.start()
-                                logger.info(
-                                    f"Initialized output plugin {stream.plugin_type} for stream {stream.name}"
-                                )
-                            except Exception as e:
-                                logger.error(
-                                    f"Failed to start plugin {stream.plugin_type}: {e}",
-                                    exc_info=True,
-                                )
-                                # Remove from cache if start fails
-                                del self._output_plugin_cache[stream.id]
-                                continue
 
                     logger.debug(
                         f"Routing CoT message to output plugin: {stream.plugin_type} (stream: {stream.name})"
@@ -1985,7 +2161,7 @@ class QueuedCOTService:
         if count == 0:
             return
 
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         last_flush = self._stats_last_flush.get(stream_id)
 
         # Flush if interval elapsed or never flushed
@@ -2009,36 +2185,54 @@ class QueuedCOTService:
         Args:
             stream_id: Specific stream to flush, or None to flush all
         """
+        # Determine which streams to flush
+        stream_ids = [stream_id] if stream_id else list(self._output_stats.keys())
+
+        # Take the counts before writing: routing workers keep counting
+        # while the write runs in its thread, and those must not be lost
+        counts = {}
+        for sid in stream_ids:
+            count = self._output_stats.get(sid, 0)
+            if count > 0:
+                counts[sid] = count
+                self._output_stats[sid] = 0
+                self._stats_last_flush[sid] = datetime.now(timezone.utc)
+
+        if not counts:
+            return
+
+        try:
+            # The database write must not block the event loop
+            await asyncio.get_running_loop().run_in_executor(
+                None, QueuedCOTService._write_output_stats, counts
+            )
+            logger.debug(f"Flushed output stats for {len(counts)} streams")
+        except Exception as e:
+            logger.error(f"Failed to flush output stats: {e}")
+            # Restore the counts so the next flush retries them
+            for sid, count in counts.items():
+                self._output_stats[sid] = self._output_stats.get(sid, 0) + count
+
+    @staticmethod
+    def _write_output_stats(counts: Dict[int, int]) -> None:
+        """Add message counts to their streams in one transaction.
+
+        Runs in an executor thread, so it opens its own app context."""
+        import app as flask_app
         from database import db
         from models.stream import Stream
 
-        try:
-            # Determine which streams to flush
-            stream_ids = [stream_id] if stream_id else list(self._output_stats.keys())
-
-            if not stream_ids:
-                return
-
-            # Batch update all streams in a single transaction
-            for sid in stream_ids:
-                count = self._output_stats.get(sid, 0)
-                if count > 0:
+        with flask_app.app.app_context():
+            try:
+                for sid, count in counts.items():
                     stream = db.session.get(Stream, sid)
                     if stream:
                         stream.update_stats(messages_sent=count)
                         logger.debug(f"Flushing {count} messages for stream {sid}")
-
-                    # Reset counter and update flush time
-                    self._output_stats[sid] = 0
-                    self._stats_last_flush[sid] = datetime.now()
-
-            # Commit once for all updates
-            db.session.commit()
-            logger.debug(f"Flushed output stats for {len(stream_ids)} streams")
-
-        except Exception as e:
-            logger.error(f"Failed to flush output stats: {e}")
-            db.session.rollback()
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                raise
 
     def _cleanup_stale_output_stats(self):
         """Remove entries for deleted/disabled streams to prevent memory leaks"""
@@ -2177,14 +2371,18 @@ class QueuedCOTService:
                 return False
 
             phase = time.monotonic()
-            test_config = await self._create_pytak_config(tak_server)
+            test_config = self._create_pytak_config(tak_server)
             timings["config"] = time.monotonic() - phase
 
             phase = time.monotonic()
-            test_connection = await asyncio.wait_for(
-                pytak.protocol_factory(test_config),
-                timeout=5.0,  # Short timeout for health check
-            )
+            try:
+                test_connection = await asyncio.wait_for(
+                    pytak.protocol_factory(test_config),
+                    timeout=5.0,  # Short timeout for health check
+                )
+            finally:
+                # pytak has loaded the cert/key into its SSL context by now
+                QueuedCOTService._cleanup_pytak_config_files(test_config)
             timings["connect"] = time.monotonic() - phase
 
             # Clean up test connection — best effort only. The health
@@ -2245,7 +2443,7 @@ class QueuedCOTService:
             logger.info(f"Creating PyTAK connection for {tak_server.name}")
 
             # Create PyTAK configuration
-            config = await self._create_pytak_config(tak_server)
+            config = self._create_pytak_config(tak_server)
 
             # Create connection using PyTAK's protocol factory with timeout
             logger.debug(
@@ -2254,10 +2452,14 @@ class QueuedCOTService:
             )
 
             # Add timeout to prevent hanging
-            connection_result = await asyncio.wait_for(
-                pytak.protocol_factory(config),
-                timeout=30.0,  # 30 second timeout
-            )
+            try:
+                connection_result = await asyncio.wait_for(
+                    pytak.protocol_factory(config),
+                    timeout=30.0,  # 30 second timeout
+                )
+            finally:
+                # pytak has loaded the cert/key into its SSL context by now
+                QueuedCOTService._cleanup_pytak_config_files(config)
             return connection_result
 
         try:
@@ -2301,7 +2503,7 @@ class QueuedCOTService:
             logger.error(error_msg)
             return None
 
-    async def _create_pytak_config(self, tak_server):
+    def _create_pytak_config(self, tak_server):
         """Create PyTAK configuration from TAK server settings"""
         from configparser import ConfigParser
 
@@ -2320,10 +2522,13 @@ class QueuedCOTService:
                 "pytak", "PYTAK_TLS_DONT_VERIFY", str(not tak_server.verify_ssl).lower()
             )
 
+            # Trust anchors: the uploaded CA plus any CA chain in the P12
+            trusted_ca_parts = [getattr(tak_server, "ca_cert", None)]
+
             # Handle P12 certificate if available
             if tak_server.cert_p12 and len(tak_server.cert_p12) > 0:
                 try:
-                    cert_pem, key_pem, ca_pem = (
+                    cert_pem, key_pem, p12_ca_pem = (
                         QueuedCOTService._extract_p12_certificate(
                             tak_server.cert_p12, tak_server.get_cert_password()
                         )
@@ -2331,24 +2536,40 @@ class QueuedCOTService:
                     cert_path, key_path = QueuedCOTService._create_temp_cert_files(
                         cert_pem, key_pem
                     )
+                    QueuedCOTService._track_temp_file(config, cert_path)
+                    QueuedCOTService._track_temp_file(config, key_path)
                     config.set("pytak", "PYTAK_TLS_CLIENT_CERT", cert_path)
                     config.set("pytak", "PYTAK_TLS_CLIENT_KEY", key_path)
-
-                    # Set CA certificate for SSL verification if present in the P12
-                    if ca_pem:
-                        ca_fd, ca_path = tempfile.mkstemp(
-                            suffix=".pem", prefix="tak_ca_"
-                        )
-                        with os.fdopen(ca_fd, "wb") as ca_file:
-                            ca_file.write(ca_pem)
-                        config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
-                    else:
-                        logger.warning(
-                            f"P12 for TAK server '{tak_server.name}' does not "
-                            f"contain a CA certificate — SSL verification may fail"
-                        )
+                    trusted_ca_parts.append(p12_ca_pem)
                 except Exception as e:
                     logger.error(f"Failed to configure P12 certificate: {e}")
+
+            ca_pem = b"".join(part for part in trusted_ca_parts if part)
+            if ca_pem:
+                try:
+                    ca_fd, ca_path = tempfile.mkstemp(
+                        suffix=".pem", prefix="tak_ca_"
+                    )
+                    # Record the path before writing so callers can
+                    # clean it up even if the write fails.
+                    QueuedCOTService._track_temp_file(config, ca_path)
+                    config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", ca_path)
+                    with os.fdopen(ca_fd, "wb") as ca_file:
+                        ca_file.write(ca_pem)
+                except Exception as e:
+                    logger.error(f"Failed to write CA certificate file: {e}")
+
+            # pytak's SSL context trusts nothing beyond the CA file it is
+            # given, so without a configured CA fall back to the system
+            # (certifi) bundle rather than leaving no trust anchors at all.
+            if not config.get("pytak", "PYTAK_TLS_CLIENT_CAFILE", fallback=None):
+                import certifi
+
+                config.set("pytak", "PYTAK_TLS_CLIENT_CAFILE", certifi.where())
+                logger.debug(
+                    f"No CA configured for TAK server '{tak_server.name}'; "
+                    f"verifying against the system trust store"
+                )
 
         logger.debug(
             f"Created PyTAK config for {tak_server.name}: {dict(config['pytak'])}"
@@ -2656,6 +2877,8 @@ class QueuedCOTService:
             "worker_exists": worker_exists,
             "connection_exists": tak_server_id in self.connections,
             "queue_size": 0,
+            # Received CoT discarded because the RX routing buffer was full
+            "rx_messages_dropped": self._rx_dropped.get(tak_server_id, 0),
         }
 
         # Get queue size from queue manager
@@ -2697,7 +2920,7 @@ class QueuedCOTService:
             logger.debug(
                 f"Configuration change tracking - active workers before: {list(self.workers.keys())}"
             )
-            logger.debug(f"Configuration change timestamp: {datetime.now()}")
+            logger.debug(f"Configuration change timestamp: {datetime.now(timezone.utc)}")
             logger.debug(
                 f"Configuration change context: singleton_id={id(self)}, worker_count={len(self.workers)}"
             )
@@ -2721,7 +2944,7 @@ class QueuedCOTService:
 
             # Update configuration tracking
             self.config_change_count += 1
-            self.last_config_change_timestamp = datetime.now()
+            self.last_config_change_timestamp = datetime.now(timezone.utc)
 
             # Update queue manager configuration
             await self.queue_manager.on_configuration_change(new_config)
@@ -2746,7 +2969,7 @@ class QueuedCOTService:
             tak_server_id: TAK server identifier
         """
         logger.debug(
-            f"Stopping worker for TAK server {tak_server_id} at {datetime.now()}"
+            f"Stopping worker for TAK server {tak_server_id} at {datetime.now(timezone.utc)}"
         )
         logger.debug(
             f"Pre-stop worker registry state: {list(self.workers.keys())} active workers"
@@ -2762,7 +2985,7 @@ class QueuedCOTService:
                 pass
             del self.workers[tak_server_id]
             logger.debug(
-                f"Worker task stopped and removed from registry for TAK server {tak_server_id} at {datetime.now()}"
+                f"Worker task stopped and removed from registry for TAK server {tak_server_id} at {datetime.now(timezone.utc)}"
             )
             logger.debug(
                 f"Worker mapping removed: TAK_server_{tak_server_id} no longer mapped"
@@ -2808,7 +3031,7 @@ class QueuedCOTService:
                 )
 
         logger.debug(
-            f"Complete cleanup finished for TAK server {tak_server_id} at {datetime.now()}"
+            f"Complete cleanup finished for TAK server {tak_server_id} at {datetime.now(timezone.utc)}"
         )
         logger.debug(
             f"Post-cleanup worker registry state: {list(self.workers.keys())} active workers"
@@ -2833,7 +3056,7 @@ class QueuedCOTService:
             tak_server_name = f"TAK Server {tak_server_id}"
 
         logger.debug(
-            f"Comprehensive worker cleanup for TAK server {tak_server_id} ({tak_server_name}) at {datetime.now()}"
+            f"Comprehensive worker cleanup for TAK server {tak_server_id} ({tak_server_name}) at {datetime.now(timezone.utc)}"
         )
         logger.debug(
             f"Pre-comprehensive-cleanup worker registry: {list(self.workers.keys())}"
@@ -2969,8 +3192,8 @@ class QueuedCOTService:
             UID string if found, None otherwise
         """
         try:
-            # Parse XML and extract uid attribute
-            root = ET.fromstring(event)
+            # Parse XML and extract uid attribute (entity declarations refused)
+            root = DefusedET.fromstring(event)
             uid = root.get("uid")
             return uid
         except Exception as e:
@@ -2989,7 +3212,7 @@ class QueuedCOTService:
         """
         try:
             # Parse XML and extract time attribute
-            root = ET.fromstring(event)
+            root = DefusedET.fromstring(event)
             time_str = root.get("time")
             if time_str:
                 # Parse ISO format timestamp
@@ -3004,74 +3227,6 @@ class QueuedCOTService:
         except Exception as e:
             logger.error(f"Failed to extract timestamp from COT event: {e}")
             return None
-
-    async def _transmit_events_batch(self, events: List[bytes], tak_server) -> bool:
-        """
-        Transmit a batch of events to TAK server.
-
-        Args:
-            events: List of COT events
-            tak_server: TAK server configuration (can be None for testing)
-
-        Returns:
-            True if successful
-        """
-        try:
-            # This is a mock implementation for testing
-            # In production, this would send events to the actual TAK server
-            server_info = f" to server {tak_server.id}" if tak_server else ""
-            logger.debug(f"Transmitting batch of {len(events)} events{server_info}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to transmit events batch: {e}")
-            return False
-
-    async def _process_transmission_batches(
-        self, tak_server_id: int, tak_server=None
-    ) -> bool:
-        """
-        Process transmission batches for a TAK server.
-
-        Args:
-            tak_server_id: TAK server identifier
-            tak_server: Optional TAK server object (for unit testing)
-
-        Returns:
-            True if successful
-        """
-        try:
-            # Use provided tak_server or query from database
-            if tak_server is None:
-                from models.tak_server import TakServer
-
-                tak_server = TakServer.query.get(tak_server_id)
-                if not tak_server:
-                    logger.error(f"TAK server {tak_server_id} not found")
-                    return False
-
-            # Process batches until queue is empty
-            batches_processed = 0
-            while True:
-                # Get batch from queue manager
-                batch = await self.queue_manager.get_batch(tak_server_id)
-                if not batch:
-                    break
-
-                # Transmit the batch
-                await self._transmit_events_batch(batch, tak_server)
-                batches_processed += 1
-
-                # Prevent infinite loop
-                if batches_processed > 100:
-                    logger.warning(
-                        f"Processed {batches_processed} batches, stopping to prevent infinite loop"
-                    )
-                    break
-
-            return batches_processed > 0
-        except Exception as e:
-            logger.error(f"Failed to process transmission batches: {e}")
-            return False
 
     async def remove_events_by_uid(
         self, tak_server_id: int, uids_to_remove: List[str]
@@ -3094,6 +3249,8 @@ class QueuedCOTService:
             queue = self.queues[tak_server_id]
             removed_count = 0
             events_to_keep = []
+            # Set membership: this runs per batch against the whole queue
+            uids_to_remove = set(uids_to_remove)
 
             # Drain the queue and check each event
             while not queue.empty():
@@ -3127,7 +3284,12 @@ class QueuedCOTService:
         Args:
             stream_id: Specific stream ID to invalidate, or None to invalidate all
         """
+        # A stream changed: its TAK server membership or active flag may
+        # have too, so drop every cached stream lookup.
+        self._stream_route_cache.clear()
+
         if stream_id is not None:
+            self._plugin_init_locks.pop(stream_id, None)
             if stream_id in self._output_plugin_cache:
                 plugin = self._output_plugin_cache[stream_id]
                 try:
@@ -3176,6 +3338,7 @@ class QueuedCOTService:
                 logger.error(f"Error invalidating plugin cache: {e}")
         else:
             # Fallback: Just remove from cache without cleanup (shouldn't happen in normal operation)
+            self._stream_route_cache.clear()
             if stream_id is not None:
                 if stream_id in self._output_plugin_cache:
                     del self._output_plugin_cache[stream_id]
@@ -3297,7 +3460,7 @@ class QueuedCOTService:
             circuit_config = self.parallel_config.get("circuit_breaker", {})
             recovery_timeout = circuit_config.get("recovery_timeout", 60.0)
             if (
-                datetime.now() - self._circuit_breaker_open_time
+                datetime.now(timezone.utc) - self._circuit_breaker_open_time
             ).total_seconds() > recovery_timeout:
                 self._circuit_breaker_open = False
                 self._circuit_breaker_failures = 0
@@ -3320,7 +3483,7 @@ class QueuedCOTService:
             and not self._circuit_breaker_open
         ):
             self._circuit_breaker_open = True
-            self._circuit_breaker_open_time = datetime.now()
+            self._circuit_breaker_open_time = datetime.now(timezone.utc)
             logger.warning(
                 f"Circuit breaker opened after {self._circuit_breaker_failures} failures"
             )
@@ -3525,7 +3688,18 @@ class QueuedCOTService:
                             "_attributes"
                         ].items():
                             if attr_name not in PROTECTED_ELEMENTS["event"]:
-                                event_element.set(attr_name, str(attr_value))
+                                if not QueuedCOTService._is_valid_xml_name(
+                                    attr_name
+                                ):
+                                    logger.warning(
+                                        f"Invalid XML attribute name: {attr_name!r:.80}"
+                                    )
+                                    continue
+                                value = QueuedCOTService._bounded_attrib_value(
+                                    attr_value, f"event@{attr_name}"
+                                )
+                                if value is not None:
+                                    event_element.set(attr_name, value)
                             else:
                                 logger.warning(
                                     f"Skipping protected event attribute: {attr_name}"
@@ -3545,7 +3719,9 @@ class QueuedCOTService:
 
                         # Sanitize element name (basic XML name validation)
                         if not QueuedCOTService._is_valid_xml_name(elem_name):
-                            logger.warning(f"Invalid XML element name: {elem_name}")
+                            logger.warning(
+                                f"Invalid XML element name: {elem_name!r:.80}"
+                            )
                             continue
 
                         # Create the element under detail
@@ -3555,7 +3731,11 @@ class QueuedCOTService:
                         if isinstance(elem_data, dict):
                             # Handle text content
                             if "_text" in elem_data:
-                                custom_elem.text = str(elem_data["_text"])
+                                custom_elem.text = (
+                                    QueuedCOTService._bounded_attrib_value(
+                                        elem_data["_text"], elem_name
+                                    )
+                                )
 
                             # Handle XML attributes
                             if "_attributes" in elem_data:
@@ -3563,7 +3743,11 @@ class QueuedCOTService:
                                     "_attributes"
                                 ].items():
                                     if QueuedCOTService._is_valid_xml_name(attr_name):
-                                        custom_elem.set(attr_name, str(attr_value))
+                                        value = QueuedCOTService._bounded_attrib_value(
+                                            attr_value, f"{elem_name}@{attr_name}"
+                                        )
+                                        if value is not None:
+                                            custom_elem.set(attr_name, value)
 
                             # Handle subelements (any key that's not special)
                             for sub_name, sub_value in elem_data.items():
@@ -3572,16 +3756,27 @@ class QueuedCOTService:
                                         sub_elem = etree.SubElement(
                                             custom_elem, sub_name
                                         )
+                                        sub_label = f"{elem_name}/{sub_name}"
                                         if isinstance(sub_value, str):
-                                            sub_elem.text = sub_value
+                                            sub_elem.text = (
+                                                QueuedCOTService._bounded_attrib_value(
+                                                    sub_value, sub_label
+                                                )
+                                            )
                                         elif (
                                             isinstance(sub_value, dict)
                                             and "_text" in sub_value
                                         ):
-                                            sub_elem.text = str(sub_value["_text"])
+                                            sub_elem.text = (
+                                                QueuedCOTService._bounded_attrib_value(
+                                                    sub_value["_text"], sub_label
+                                                )
+                                            )
                         elif isinstance(elem_data, str):
                             # Simple string value becomes text content
-                            custom_elem.text = elem_data
+                            custom_elem.text = QueuedCOTService._bounded_attrib_value(
+                                elem_data, elem_name
+                            )
 
         except Exception as e:
             logger.error(f"Error applying custom CoT attributes: {e}")
@@ -3606,7 +3801,6 @@ class QueuedCOTService:
             - Without location: Status-only (b-t-c-v) - roster presence only
         """
         from services.version import get_version
-        import random
 
         # Check if identity is explicitly enabled
         if not getattr(tak_server, "identity_enabled", False):
@@ -3628,7 +3822,7 @@ class QueuedCOTService:
         )
         if not uid_suffix:
             # Generate random 6-digit suffix, cache it, and persist to the database
-            uid_suffix = str(random.randint(0, 999999)).zfill(6)
+            uid_suffix = str(secrets.randbelow(1_000_000)).zfill(6)
             QueuedCOTService._identity_uid_suffixes[tak_server.id] = uid_suffix
             try:
                 # Try direct assignment first (works for ORM models)
@@ -3651,8 +3845,9 @@ class QueuedCOTService:
             except Exception as e:
                 logger.warning(f"Could not persist UID suffix to database: {e}")
 
-        # Build unique UID
-        uid = f"trakbridge-{tak_server.name}-{uid_suffix}"
+        # Build unique UID from a name reduced to letters, digits and hyphens
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "-", tak_server.name or "").strip("-")
+        uid = f"trakbridge-{safe_name or f'server{tak_server.id}'}-{uid_suffix}"
 
         # Generate timestamps
         now = datetime.now(timezone.utc)
@@ -3764,6 +3959,49 @@ class QueuedCOTService:
         return xml_bytes
 
     @staticmethod
+    def _event_time_utc(timestamp: Any) -> datetime:
+        """Normalise a plugin timestamp to an aware UTC datetime.
+
+        CoT times are formatted with a literal "Z", so every event time
+        must really be UTC. ISO strings and datetimes with an offset are
+        converted; naive ones are taken as UTC. Missing or unparseable
+        values fall back to the current UTC time.
+        """
+        if not timestamp:
+            return datetime.now(timezone.utc)
+
+        if isinstance(timestamp, str):
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (ValueError, TypeError) as e:
+                logger.warning(
+                    f"Invalid timestamp format: {timestamp!r:.100}, error: {e}"
+                )
+                return datetime.now(timezone.utc)
+        elif isinstance(timestamp, datetime):
+            parsed = timestamp
+        else:
+            logger.warning(f"Unexpected timestamp type: {type(timestamp)}")
+            return datetime.now(timezone.utc)
+
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
+    def _bounded_attrib_value(value: Any, label: str) -> Optional[str]:
+        """Return a custom CoT value as a string, or None if it is longer
+        than MAX_COT_ATTRIB_LENGTH (dropped with a warning, not truncated)."""
+        text = str(value)
+        if len(text) > MAX_COT_ATTRIB_LENGTH:
+            logger.warning(
+                f"Custom CoT value for '{label}' exceeds "
+                f"{MAX_COT_ATTRIB_LENGTH} characters ({len(text)}); dropped"
+            )
+            return None
+        return text
+
+    @staticmethod
     def _is_valid_xml_name(name: str) -> bool:
         """
         Validate XML element/attribute name to prevent injection.
@@ -3774,9 +4012,9 @@ class QueuedCOTService:
         Returns:
             True if name is valid XML name
         """
-        import re
-
         if not name or not isinstance(name, str):
+            return False
+        if len(name) > MAX_COT_ATTRIB_NAME_LENGTH:
             return False
 
         # XML name rules: start with letter/underscore, followed by letters/digits/hyphens/periods/underscores
@@ -3839,19 +4077,10 @@ class QueuedCOTService:
                     )
                     continue
 
-                # Use existing logic from your current implementation
-                if "timestamp" in location and location["timestamp"]:
-                    if isinstance(location["timestamp"], str):
-                        try:
-                            event_time = datetime.fromisoformat(
-                                location["timestamp"].replace("Z", "+00:00")
-                            ).replace(tzinfo=None)
-                        except ValueError:
-                            event_time = datetime.now(timezone.utc)
-                    else:
-                        event_time = location["timestamp"]
-                else:
-                    event_time = datetime.now(timezone.utc)
+                # Parse timestamp - always an aware UTC datetime
+                event_time = QueuedCOTService._event_time_utc(
+                    location.get("timestamp")
+                )
 
                 time_str = event_time.strftime("%Y-%m-%dT%H:%M:%SZ")
                 stale_str = (event_time + timedelta(seconds=stale_time)).strftime(
@@ -3992,6 +4221,13 @@ class QueuedCOTService:
             if tak_server.protocol.lower() in ["tls", "ssl"]:
                 ssl_context = QueuedCOTService._create_ssl_context(tak_server)
 
+                # Trust the uploaded CA in addition to the system store
+                uploaded_ca = getattr(tak_server, "ca_cert", None)
+                if uploaded_ca:
+                    ssl_context.load_verify_locations(
+                        cadata=uploaded_ca.decode("ascii")
+                    )
+
                 if tak_server.cert_p12 and len(tak_server.cert_p12) > 0:
                     try:
                         cert_pem, key_pem, ca_pem = (
@@ -4005,14 +4241,12 @@ class QueuedCOTService:
                         ssl_context.load_cert_chain(
                             certfile=cert_path, keyfile=key_path
                         )
-                        # Load CA certificate for server verification if present
+                        # Trust the P12's CA chain in addition to the system
+                        # store already loaded by create_default_context()
                         if ca_pem:
-                            ca_fd, ca_path = tempfile.mkstemp(
-                                suffix=".pem", prefix="tak_ca_"
+                            ssl_context.load_verify_locations(
+                                cadata=ca_pem.decode("ascii")
                             )
-                            with os.fdopen(ca_fd, "wb") as ca_file:
-                                ca_file.write(ca_pem)
-                            ssl_context.load_verify_locations(cafile=ca_path)
                         logger.debug(
                             f"Loaded client certificate for TAK server '{tak_server.name}'"
                         )
@@ -4093,8 +4327,9 @@ class QueuedCOTService:
         """Extract certificate, key, and CA certificate from P12 data.
 
         Returns:
-            Tuple of (cert_pem, key_pem, ca_pem) where ca_pem is None
-            if the P12 does not contain a CA certificate chain.
+            Tuple of (cert_pem, key_pem, ca_pem). ca_pem holds every CA
+            certificate in the P12 (e.g. intermediate and root) as
+            concatenated PEM, or None if the P12 carries no CA chain.
         """
         try:
             password_bytes = password.encode("utf-8") if password else None
@@ -4109,11 +4344,13 @@ class QueuedCOTService:
                 encryption_algorithm=serialization.NoEncryption(),
             )
 
-            # Extract CA certificate from the chain if present
+            # Keep the whole CA chain: trusting only the first certificate
+            # breaks servers whose certificate is issued by an intermediate.
             ca_pem = None
             if additional_certificates:
-                ca_pem = additional_certificates[0].public_bytes(
-                    serialization.Encoding.PEM
+                ca_pem = b"".join(
+                    ca.public_bytes(serialization.Encoding.PEM)
+                    for ca in additional_certificates
                 )
 
             return cert_pem, key_pem, ca_pem
@@ -4145,6 +4382,35 @@ class QueuedCOTService:
                 )
             logger.error(f"Error creating temporary Certificate Files: {e}")
             raise
+
+    # pytak ignores keys it does not know; this one lists the temp files
+    # _create_pytak_config wrote, so cleanup never touches anything else
+    # (such as the system CA bundle referenced by PYTAK_TLS_CLIENT_CAFILE).
+    _PYTAK_TEMP_FILES_KEY = "TRAKBRIDGE_TEMP_FILES"
+
+    @staticmethod
+    def _track_temp_file(config, path: str) -> None:
+        """Record a temp file written for a pytak config."""
+        key = QueuedCOTService._PYTAK_TEMP_FILES_KEY
+        existing = config.get("pytak", key, fallback="")
+        paths = [p for p in existing.split(os.pathsep) if p] + [path]
+        config.set("pytak", key, os.pathsep.join(paths))
+
+    @staticmethod
+    def _cleanup_pytak_config_files(config) -> None:
+        """Delete the cert/key/CA temp files ``_create_pytak_config`` wrote.
+
+        These come from the TAK server's P12 (the key unencrypted). pytak
+        reads them once, inside ``protocol_factory``, so they must be
+        removed as soon as that call returns or raises. Only files listed
+        under ``_PYTAK_TEMP_FILES_KEY`` are deleted.
+        """
+        if not config:
+            return
+        tracked = config.get(QueuedCOTService._PYTAK_TEMP_FILES_KEY) or ""
+        QueuedCOTService._cleanup_temp_files(
+            *[p for p in tracked.split(os.pathsep) if p]
+        )
 
     @staticmethod
     def _cleanup_temp_files(*file_paths):
@@ -4182,7 +4448,7 @@ def get_queued_cot_service(
     if _queued_service is None:
         # Create new instance with bypass for compatibility
         logger.debug(
-            f"Creating legacy queued COT service instance via get_queued_cot_service() at {datetime.now()}"
+            f"Creating legacy queued COT service instance via get_queued_cot_service() at {datetime.now(timezone.utc)}"
         )
         _queued_service = QueuedCOTService(queue_config, _bypass_singleton_check=True)
     return _queued_service
@@ -4193,13 +4459,13 @@ def reset_queued_cot_service():
     global _queued_service
     if _queued_service is not None:
         logger.debug(
-            f"Resetting legacy queued COT service instance {id(_queued_service)} at {datetime.now()}"
+            f"Resetting legacy queued COT service instance {id(_queued_service)} at {datetime.now(timezone.utc)}"
         )
     _queued_service = None
     # Also reset the singleton instance
     if QueuedCOTService._instance is not None:
         logger.debug(
-            f"Resetting singleton instance {id(QueuedCOTService._instance)} at {datetime.now()}"
+            f"Resetting singleton instance {id(QueuedCOTService._instance)} at {datetime.now(timezone.utc)}"
         )
         QueuedCOTService._instance = None
     # Worker/connection tracking is class-level state shared across

@@ -28,6 +28,9 @@ class TakServer(db.Model, TimestampMixin):
     cert_password = db.Column(
         db.String(255)
     )  # Password for P12 certificate (encrypted)
+    # CA certificate (or chain) trusted for this server, always stored as PEM
+    ca_cert = db.Column(db.LargeBinary, nullable=True)
+    ca_cert_filename = db.Column(db.String(255), nullable=True)
     verify_ssl = db.Column(db.Boolean, default=True)
     tls_version = db.Column(
         db.String(10), default="1.3", nullable=False
@@ -118,6 +121,8 @@ class TakServer(db.Model, TimestampMixin):
             "enable_rx": self.enable_rx,
             "has_certificate": bool(self.cert_p12),
             "cert_filename": self.cert_p12_filename,
+            "has_ca_certificate": bool(self.ca_cert),
+            "ca_cert_filename": self.ca_cert_filename,
             "identity_enabled": self.identity_enabled,
             "identity_callsign": self.identity_callsign,
             "identity_role": self.identity_role,

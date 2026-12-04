@@ -19,6 +19,7 @@ from typing import Dict, Any
 from services.cot_service import get_cot_service, reset_cot_service
 from services.queue_manager import reset_queue_manager
 from models.tak_server import TakServer
+from utils.cot_test_helpers import drain_queue_batches
 
 
 class TestQueuePerformanceIntegration:
@@ -50,50 +51,44 @@ class TestQueuePerformanceIntegration:
         # Create queue first
         await cot_service.queue_manager.create_queue(tak_server.id)
 
-        # Mock the actual transmission to avoid network calls
-        transmitted_events = []
+        start_time = time.time()
 
-        async def mock_transmit(events, server):
-            transmitted_events.extend(events)
-            await asyncio.sleep(0.001)  # Simulate minimal network delay
+        # Generate and queue 300 GPS points rapidly
+        tasks = []
+        for i in range(point_count):
+            event = self._create_deepstate_event(
+                f"deepstate-{i}", lat=40.7128 + i * 0.001, lon=-74.0060 + i * 0.001
+            )
+            task = asyncio.create_task(
+                cot_service.enqueue_event(event, tak_server.id)
+            )
+            tasks.append(task)
 
-        with patch.object(
-            cot_service, "_transmit_events_batch", side_effect=mock_transmit
-        ):
-            start_time = time.time()
+        # Wait for all events to be queued
+        await asyncio.gather(*tasks)
 
-            # Generate and queue 300 GPS points rapidly
-            tasks = []
-            for i in range(point_count):
-                event = self._create_deepstate_event(
-                    f"deepstate-{i}", lat=40.7128 + i * 0.001, lon=-74.0060 + i * 0.001
-                )
-                task = asyncio.create_task(
-                    cot_service.enqueue_event(event, tak_server.id)
-                )
-                tasks.append(task)
+        # Drain every queued event the way the TX loop does
+        transmitted_events = [
+            event
+            for batch in await drain_queue_batches(cot_service, tak_server.id)
+            for event in batch
+        ]
 
-            # Wait for all events to be queued
-            await asyncio.gather(*tasks)
+        total_time = time.time() - start_time
 
-            # Process all events through transmission
-            await cot_service._process_transmission_batches(tak_server.id, tak_server)
+        # Performance assertions
+        assert (
+            total_time < batch_processing_time_limit
+        ), f"Processing took {total_time}s, expected < {batch_processing_time_limit}s"
+        assert (
+            len(transmitted_events) == point_count
+        ), f"Expected {point_count} events, got {len(transmitted_events)}"
 
-            total_time = time.time() - start_time
-
-            # Performance assertions
-            assert (
-                total_time < batch_processing_time_limit
-            ), f"Processing took {total_time}s, expected < {batch_processing_time_limit}s"
-            assert (
-                len(transmitted_events) == point_count
-            ), f"Expected {point_count} events, got {len(transmitted_events)}"
-
-            # Throughput assertion (events per second)
-            throughput = point_count / total_time
-            assert (
-                throughput > 10.0
-            ), f"Throughput {throughput} events/sec too low, expected > 10/sec"
+        # Throughput assertion (events per second)
+        throughput = point_count / total_time
+        assert (
+            throughput > 10.0
+        ), f"Throughput {throughput} events/sec too low, expected > 10/sec"
 
     @pytest.mark.asyncio
     async def test_configuration_change_propagation_time(self, app, db_session):
@@ -226,54 +221,46 @@ class TestQueuePerformanceIntegration:
             initial_status["size"] == 0
         ), f"Queue should start empty, but has {initial_status['size']} events"
 
-        transmission_calls = []
-        total_events_transmitted = 0
+        # Queue events sequentially to avoid race conditions
+        for i in range(event_count):
+            event = self._create_test_event(f"batch-{i}")
+            success = await cot_service.enqueue_event(event, tak_server.id)
+            assert success, f"Failed to enqueue event {i}"
 
-        async def mock_transmit_batch(events, server):
-            nonlocal total_events_transmitted
-            transmission_calls.append(len(events))
-            total_events_transmitted += len(events)
-            await asyncio.sleep(0.01)  # Simulate transmission time
+        # Verify events are queued before processing
+        queue_status = cot_service.get_queue_status(tak_server.id)
+        print(
+            f"DEBUG: After queuing {event_count} events, queue status: {queue_status}"
+        )
+        assert queue_status["size"] == event_count, (
+            f"Expected {event_count} events queued, " f"got {queue_status['size']}"
+        )
 
-        with patch.object(
-            cot_service, "_transmit_events_batch", side_effect=mock_transmit_batch
-        ):
-            # Queue events sequentially to avoid race conditions
-            for i in range(event_count):
-                event = self._create_test_event(f"batch-{i}")
-                success = await cot_service.enqueue_event(event, tak_server.id)
-                assert success, f"Failed to enqueue event {i}"
+        # Drain all batches the way the TX loop does
+        transmission_calls = [
+            len(batch)
+            for batch in await drain_queue_batches(cot_service, tak_server.id)
+        ]
+        total_events_transmitted = sum(transmission_calls)
 
-            # Verify events are queued before processing
-            queue_status = cot_service.get_queue_status(tak_server.id)
-            print(
-                f"DEBUG: After queuing {event_count} events, queue status: {queue_status}"
-            )
-            assert queue_status["size"] == event_count, (
-                f"Expected {event_count} events queued, " f"got {queue_status['size']}"
-            )
+        # Verify that exactly the right number of events were transmitted
+        assert total_events_transmitted == event_count, (
+            f"Expected {event_count} events transmitted, "
+            f"got {total_events_transmitted}"
+        )
 
-            # Process all batches once
-            await cot_service._process_transmission_batches(tak_server.id, tak_server)
+        # Verify batching occurred (should be fewer transmission calls than events)
+        assert len(transmission_calls) < event_count, (
+            f"Expected fewer than {event_count} transmission calls "
+            f"for batching, got {len(transmission_calls)}"
+        )
 
-            # Verify that exactly the right number of events were transmitted
-            assert total_events_transmitted == event_count, (
-                f"Expected {event_count} events transmitted, "
-                f"got {total_events_transmitted}"
-            )
-
-            # Verify batching occurred (should be fewer transmission calls than events)
-            assert len(transmission_calls) < event_count, (
-                f"Expected fewer than {event_count} transmission calls "
-                f"for batching, got {len(transmission_calls)}"
-            )
-
-            # Verify queue is empty after processing
-            final_status = cot_service.get_queue_status(tak_server.id)
-            assert final_status["size"] == 0, (
-                f"Queue should be empty after processing, "
-                f"got {final_status['size']}"
-            )
+        # Verify queue is empty after processing
+        final_status = cot_service.get_queue_status(tak_server.id)
+        assert final_status["size"] == 0, (
+            f"Queue should be empty after processing, "
+            f"got {final_status['size']}"
+        )
 
     @pytest.mark.asyncio
     async def test_concurrent_stream_processing(self, app, db_session):
@@ -305,53 +292,47 @@ class TestQueuePerformanceIntegration:
 
         transmitted_events = {server.id: [] for server in tak_servers}
 
-        async def mock_transmit(events, server):
-            transmitted_events[server.id].extend(events)
-            await asyncio.sleep(0.005)  # Simulate transmission delay
+        start_time = time.time()
 
-        with patch.object(
-            cot_service, "_transmit_events_batch", side_effect=mock_transmit
-        ):
-            start_time = time.time()
+        # Process events concurrently across all streams
+        all_tasks = []
+        for server in tak_servers:
+            for i in range(events_per_stream):
+                event = self._create_test_event(f"concurrent-{server.id}-{i}")
+                task = asyncio.create_task(
+                    cot_service.enqueue_event(event, server.id)
+                )
+                all_tasks.append(task)
 
-            # Process events concurrently across all streams
-            all_tasks = []
-            for server in tak_servers:
-                for i in range(events_per_stream):
-                    event = self._create_test_event(f"concurrent-{server.id}-{i}")
-                    task = asyncio.create_task(
-                        cot_service.enqueue_event(event, server.id)
-                    )
-                    all_tasks.append(task)
+        # Wait for all events to be queued
+        await asyncio.gather(*all_tasks)
 
-            # Wait for all events to be queued
-            await asyncio.gather(*all_tasks)
+        # Drain all queues the way the TX loop does
+        for server in tak_servers:
+            for batch in await drain_queue_batches(cot_service, server.id):
+                transmitted_events[server.id].extend(batch)
 
-            # Process all queues
-            for server in tak_servers:
-                await cot_service._process_transmission_batches(server.id, server)
+        total_time = time.time() - start_time
 
-            total_time = time.time() - start_time
+        # Verify events processed (allow for some loss due to concurrent processing)
+        total_transmitted = sum(
+            len(events) for events in transmitted_events.values()
+        )
+        expected_total = stream_count * events_per_stream
 
-            # Verify events processed (allow for some loss due to concurrent processing)
-            total_transmitted = sum(
-                len(events) for events in transmitted_events.values()
-            )
-            expected_total = stream_count * events_per_stream
+        # Allow for up to 5% event loss during concurrent processing due to
+        # queue overflow, event loop binding issues, or race conditions
+        min_expected = int(expected_total * 0.95)
+        assert total_transmitted >= min_expected, (
+            f"Expected at least {min_expected} events, " f"got {total_transmitted}"
+        )
 
-            # Allow for up to 5% event loss during concurrent processing due to
-            # queue overflow, event loop binding issues, or race conditions
-            min_expected = int(expected_total * 0.95)
-            assert total_transmitted >= min_expected, (
-                f"Expected at least {min_expected} events, " f"got {total_transmitted}"
-            )
-
-            # Performance should not degrade significantly with concurrent streams
-            avg_throughput = total_transmitted / total_time
-            assert avg_throughput > 15.0, (
-                f"Concurrent throughput {avg_throughput} events/sec too low "
-                "(reduced threshold for concurrent processing)"
-            )
+        # Performance should not degrade significantly with concurrent streams
+        avg_throughput = total_transmitted / total_time
+        assert avg_throughput > 15.0, (
+            f"Concurrent throughput {avg_throughput} events/sec too low "
+            "(reduced threshold for concurrent processing)"
+        )
 
     def _create_test_event(self, uid: str) -> bytes:
         """Helper method to create test COT events"""
@@ -415,11 +396,11 @@ class TestQueueSystemIntegration:
         assert metrics["queue_size"] == 5
 
         # Test that metrics update correctly
-        await cot_service._process_transmission_batches(tak_server.id, tak_server)
+        await drain_queue_batches(cot_service, tak_server.id)
         updated_metrics = await cot_service.get_queue_metrics(tak_server.id)
 
-        # Queue should be processed
-        assert updated_metrics["queue_size"] <= metrics["queue_size"]
+        # Queue should be fully drained
+        assert updated_metrics["queue_size"] == 0
 
     def _create_test_event(self, uid: str) -> bytes:
         """Helper method to create test COT events"""

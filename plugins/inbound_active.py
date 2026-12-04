@@ -353,7 +353,10 @@ class InboundActive(BaseInboundPlugin):
         subscribe_topic = config.get("mqtt_subscribe_topic", "")
         qos = int(config.get("mqtt_qos", 0))
 
-        client = paho_mqtt.Client(client_id=client_id or None)
+        client = paho_mqtt.Client(
+            paho_mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id or None,
+        )
 
         username = config.get("mqtt_username", "")
         password = config.get("mqtt_password", "")
@@ -363,8 +366,8 @@ class InboundActive(BaseInboundPlugin):
         if use_tls:
             client.tls_set()
 
-        def on_connect(client, userdata, flags, rc):
-            if rc == 0:
+        def on_connect(client, userdata, flags, reason_code, properties):
+            if not reason_code.is_failure:
                 self._mqtt_connected = True
                 logger.info(
                     f"InboundActive MQTT connected to {host}:{port}"
@@ -378,14 +381,16 @@ class InboundActive(BaseInboundPlugin):
                     logger.warning("InboundActive: no subscribe topic configured")
             else:
                 logger.error(
-                    f"InboundActive MQTT connection failed (rc={rc})"
+                    f"InboundActive MQTT connection failed (rc={reason_code})"
                 )
 
-        def on_disconnect(client, userdata, rc):
+        def on_disconnect(
+            client, userdata, disconnect_flags, reason_code, properties
+        ):
             self._mqtt_connected = False
-            if rc != 0:
+            if reason_code.is_failure:
                 logger.warning(
-                    f"InboundActive MQTT disconnected (rc={rc}), will reconnect"
+                    f"InboundActive MQTT disconnected (rc={reason_code}), will reconnect"
                 )
 
         def on_message(client, userdata, msg):

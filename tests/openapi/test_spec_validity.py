@@ -26,5 +26,4 @@ def test_spec_has_expected_top_level_shape(app):
         "sessionAuth",
         "csrfToken",
         "bearerAuth",
-        "apiKeyAuth",
     }

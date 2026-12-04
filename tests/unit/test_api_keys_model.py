@@ -135,7 +135,9 @@ class TestIsValid:
     def test_naive_expires_at_treated_as_utc(self, key_pair, db_session):
         # SQLite strips tzinfo on read; the model must tolerate that.
         key, _plaintext = key_pair
-        key.expires_at = datetime.utcnow() - timedelta(minutes=1)
+        key.expires_at = datetime.now(timezone.utc).replace(
+            tzinfo=None
+        ) - timedelta(minutes=1)
         db_session.commit()
         assert key.is_valid() is False
 

@@ -113,13 +113,12 @@ fail the plugin's per-stream key check.
 Generate a new inbound key via `POST /api/inbound/generate-api-key`
 (requires `streams:write` permission — accessed through the browser UI).
 
-### 4. Legacy `X-API-Key` header
+### `X-API-Key` header is not supported
 
-Retained for backwards compatibility with a handful of routes that
-historically used the `@api_key_or_auth_required` decorator. Behaviour
-is now functionally equivalent to session auth. **New integrations
-should use option 1** — the bearer/`tb_pat_` scheme has proper scoping,
-expiry, and revocation.
+TrakBridge does not read an `X-API-Key` header. Requests that send only
+that header are rejected with `401`. Integrations written against older
+documentation should switch to option 1 and send
+`Authorization: Bearer tb_pat_...` instead.
 
 ## Base conventions
 

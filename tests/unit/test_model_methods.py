@@ -132,7 +132,7 @@ class TestStandardizedModelMethods:
                 safe_config_str != full_config_str
             ), "Full dict should differ from safe dict"
             assert (
-                "secret_password" in full_config_str or "ENC:v1:" in full_config_str
+                "secret_password" in full_config_str or "ENC:v2:" in full_config_str
             ), "Full dict should include either decrypted password or encrypted value"
 
     def test_standardized_model_repr_methods(self, app, db_session):

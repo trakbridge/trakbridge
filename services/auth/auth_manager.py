@@ -34,7 +34,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 # Third-party imports
-from flask import current_app, request
+from flask import request
 
 # Local application imports
 from models.user import AccountStatus, AuthProvider, User, UserRole, UserSession
@@ -690,26 +690,63 @@ class AuthenticationManager:
             }
 
     def _get_client_ip(self) -> str:
-        """Get client IP with X-Forwarded-For validation"""
+        """Get the client IP used for rate limiting and audit events.
+
+        Uses ``request.remote_addr`` only. Behind a trusted proxy, app.py
+        wraps the app in werkzeug's ProxyFix (PROXY_TRUSTED /
+        TRUSTED_PROXY_COUNT), which sets ``remote_addr`` to the client
+        address the trusted proxy reported. Reading X-Forwarded-For here
+        directly would trust entries the client wrote itself.
+        """
         try:
             if request:
-                # Check if behind trusted proxy
-                proxy_trusted = current_app.config.get('PROXY_TRUSTED', False)
-
-                if proxy_trusted:
-                    # Get first IP from X-Forwarded-For (client IP)
-                    forwarded = request.environ.get('HTTP_X_FORWARDED_FOR')
-                    if forwarded:
-                        # Take first IP, ignore proxy chain
-                        client_ip = forwarded.split(',')[0].strip()
-                        logger.debug(f"Client IP from X-Forwarded-For: {client_ip}")
-                        return client_ip
-
-                # Direct connection or untrusted proxy
                 return request.remote_addr or "unknown"
         except RuntimeError:
             pass
         return "unknown"
+
+    def verify_password_for_change(
+        self, user: User, password: str
+    ) -> AuthenticationResult:
+        """Verify a user's current password during a password change.
+
+        Shares the login lockout: failures count towards the same per-user
+        and per-IP limits, increment the account's failed-login count, and
+        are audit-logged.
+
+        Returns SUCCESS, INVALID_CREDENTIALS, or USER_LOCKED once the
+        lockout applies (including on the attempt that reaches it).
+        """
+        self._cleanup_login_attempts()
+        client_ip = self._get_client_ip()
+
+        if user.is_locked() or self._is_rate_limited(user.username, client_ip):
+            self._log_authentication_event(
+                user.username, AuthProvider.LOCAL, False,
+                "forced password change refused: account locked out",
+            )
+            return AuthenticationResult.USER_LOCKED
+
+        if user.check_password(password):
+            return AuthenticationResult.SUCCESS
+
+        self._record_failed_attempt(user.username, client_ip)
+        user.increment_failed_login(self.max_login_attempts)
+        try:
+            from database import db
+
+            db.session.commit()
+        except Exception as e:
+            logger.error(f"Failed to update user failed login count: {e}")
+
+        self._log_authentication_event(
+            user.username, AuthProvider.LOCAL, False,
+            "forced password change: current password incorrect",
+        )
+
+        if user.is_locked() or self._is_rate_limited(user.username, client_ip):
+            return AuthenticationResult.USER_LOCKED
+        return AuthenticationResult.INVALID_CREDENTIALS
 
     def _is_rate_limited(self, username: str, ip_address: str) -> bool:
         """Check if user/IP is rate limited"""

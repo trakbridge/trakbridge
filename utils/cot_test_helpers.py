@@ -22,7 +22,7 @@ Created: 2025-09-24
 
 import asyncio
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from services.logging_service import get_module_logger
 
 logger = get_module_logger(__name__)
@@ -207,6 +207,29 @@ async def wait_for_queue_size(
         f"{timeout}s timeout. Current size: {queue.qsize()}"
     )
     return False
+
+
+async def drain_queue_batches(
+    cot_service, tak_server_id: int, max_batches: int = 1000
+) -> List[List[bytes]]:
+    """
+    Drain a TAK server's queue the way the TX loop does, via get_batch.
+
+    Args:
+        cot_service: COT service instance
+        tak_server_id: TAK server ID
+        max_batches: Safety cap on batches drained
+
+    Returns:
+        The batches in the order they were taken from the queue
+    """
+    batches = []
+    for _ in range(max_batches):
+        batch = await cot_service.queue_manager.get_batch(tak_server_id)
+        if not batch:
+            break
+        batches.append(batch)
+    return batches
 
 
 def verify_queue_metrics(metrics: Dict[str, Any], expected_keys: list = None) -> bool:

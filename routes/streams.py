@@ -52,6 +52,7 @@ from services.cot_type_service import cot_type_service
 
 # Module-level logger
 from services.logging_service import get_module_logger
+from services.cert_utils import read_ca_upload
 from services.stream_config_service import StreamConfigService
 from services.stream_display_service import StreamDisplayService
 from services.stream_operations_service import StreamOperationsService
@@ -61,41 +62,6 @@ from utils.app_helpers import get_plugin_manager
 logger = get_module_logger(__name__)
 
 bp = Blueprint("streams", __name__)
-
-
-def _validate_and_read_ca_cert(file_storage):
-    """Read and validate a CA cert file upload.
-
-    Accepts PEM or DER encoded X.509 certificates. Returns (cert_bytes, filename)
-    or raises ValueError with a user-friendly message.
-    """
-    from cryptography import x509
-    from cryptography.hazmat.backends import default_backend
-
-    data = file_storage.read()
-    if not data:
-        raise ValueError("Uploaded CA certificate file is empty")
-    if len(data) > 50 * 1024:
-        raise ValueError("CA certificate file is too large (max 50 KB)")
-
-    # Sanitize the filename to prevent path-traversal attacks
-    from werkzeug.utils import secure_filename
-    safe_filename = secure_filename(file_storage.filename)
-    if not safe_filename:
-        raise ValueError("CA certificate filename is invalid or unsafe")
-
-    # Try PEM first, then DER
-    try:
-        x509.load_pem_x509_certificate(data, default_backend())
-        return data, safe_filename
-    except Exception:
-        pass
-    try:
-        x509.load_der_x509_certificate(data, default_backend())
-        return data, safe_filename
-    except Exception:
-        pass
-    raise ValueError("Uploaded file is not a valid PEM or DER X.509 certificate")
 
 
 def get_display_service():
@@ -181,7 +147,7 @@ def create_stream():
             if ca_cert_file and ca_cert_file.filename:
                 try:
                     from models.stream import Stream
-                    cert_bytes, cert_filename = _validate_and_read_ca_cert(ca_cert_file)
+                    cert_bytes, cert_filename = read_ca_upload(ca_cert_file)
                     stream = Stream.query.get(result["stream_id"])
                     if stream:
                         stream.ca_cert = cert_bytes
@@ -395,7 +361,7 @@ def edit_stream(stream_id):
             if ca_cert_file and ca_cert_file.filename:
                 try:
                     from models.stream import Stream
-                    cert_bytes, cert_filename = _validate_and_read_ca_cert(ca_cert_file)
+                    cert_bytes, cert_filename = read_ca_upload(ca_cert_file)
                     stream = Stream.query.get(stream_id)
                     if stream:
                         stream.ca_cert = cert_bytes

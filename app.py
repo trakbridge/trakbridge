@@ -18,11 +18,9 @@ import logging
 import os
 import signal
 import sys
-import tempfile
 import threading
 import time
 from datetime import datetime as dt
-from pathlib import Path
 from typing import Optional
 
 # Third-party imports
@@ -285,6 +283,65 @@ def _is_container_shutdown() -> bool:
     return os.getenv("CONTAINER_MANAGED", "").lower() == "true"
 
 
+def talisman_options(
+    environment: str, force_https: bool, session_cookie_secure: bool
+) -> dict:
+    """Build the Talisman settings for an environment.
+
+    Every environment gets the same CSP, frame, referrer and feature
+    policies, so CSP breakage shows up in development. Outside production
+    there is no HTTPS redirect and no HSTS (HSTS would stick to localhost
+    in the browser). The session cookie's Secure flag always follows the
+    app's SESSION_COOKIE_SECURE setting; Talisman's own default would
+    force it on for every request.
+    """
+    is_production = environment == "production"
+
+    # Configure Content Security Policy
+    csp = {
+        "default-src": ["'self'"],
+        "script-src": [
+            "'self'",
+            "'unsafe-inline'",  # Required for inline scripts
+            "https://cdn.jsdelivr.net",  # Bootstrap/Font CDN
+            "https://unpkg.com",  # Leaflet maps CDN
+        ],
+        "style-src": [
+            "'self'",
+            "'unsafe-inline'",  # Required for inline styles
+            "https://cdn.jsdelivr.net",
+            "https://fonts.googleapis.com",
+            "https://unpkg.com",  # Leaflet maps CDN
+        ],
+        "img-src": ["'self'", "data:", "https:"],
+        "font-src": [
+            "'self'",
+            "https://cdn.jsdelivr.net",
+            "https://fonts.gstatic.com",
+        ],
+        "connect-src": [
+            "'self'",
+            "https://unpkg.com",
+        ],  # unpkg for Leaflet source maps
+        "frame-ancestors": ["'none'"],  # Prevent clickjacking
+    }
+
+    return {
+        "force_https": force_https if is_production else False,
+        "strict_transport_security": is_production,
+        "strict_transport_security_preload": is_production,
+        "session_cookie_secure": session_cookie_secure,
+        "content_security_policy": csp,
+        "frame_options": "DENY",
+        "referrer_policy": "strict-origin-when-cross-origin",
+        "feature_policy": {
+            "geolocation": "'none'",
+            "microphone": "'none'",
+            "camera": "'none'",
+        },
+    }
+
+
 def create_app(config_name=None):
     global _stream_manager_ref
 
@@ -386,86 +443,6 @@ def create_app(config_name=None):
             "exempted below and tb_pat_ bearer requests bypass CSRF"
         )
 
-        # Add security headers (production only)
-        if config_instance.environment == "production":
-            try:
-                from flask_talisman import Talisman
-            except ImportError:
-                logger.warning(
-                    "flask-talisman not installed. Security headers disabled. "
-                    "Install with: pip install flask-talisman"
-                )
-                Talisman = None
-
-            if Talisman:
-                # Configure Content Security Policy
-                csp = {
-                    "default-src": ["'self'"],
-                    "script-src": [
-                        "'self'",
-                        "'unsafe-inline'",  # Required for inline scripts
-                        "https://cdn.jsdelivr.net",  # Bootstrap/Font CDN
-                        "https://unpkg.com",  # Leaflet maps CDN
-                    ],
-                    "style-src": [
-                        "'self'",
-                        "'unsafe-inline'",  # Required for inline styles
-                        "https://cdn.jsdelivr.net",
-                        "https://fonts.googleapis.com",
-                        "https://unpkg.com",  # Leaflet maps CDN
-                    ],
-                    "img-src": ["'self'", "data:", "https:"],
-                    "font-src": [
-                        "'self'",
-                        "https://cdn.jsdelivr.net",
-                        "https://fonts.gstatic.com",
-                    ],
-                    "connect-src": [
-                        "'self'",
-                        "https://unpkg.com",
-                    ],  # unpkg for Leaflet source maps
-                    "frame-ancestors": ["'none'"],  # Prevent clickjacking
-                }
-
-                # Determine if we should force HTTPS:
-                # - If behind reverse proxy (nginx), it handles SSL termination
-                # - User can explicitly disable via FORCE_HTTPS=false
-                force_https_config = getattr(config_instance, "FORCE_HTTPS", True)
-                force_https = force_https_config and not proxy_trusted
-
-                Talisman(
-                    app,
-                    force_https=force_https,
-                    strict_transport_security=True,
-                    strict_transport_security_preload=True,
-                    content_security_policy=csp,
-                    frame_options="DENY",
-                    referrer_policy="strict-origin-when-cross-origin",
-                    feature_policy={
-                        "geolocation": "'none'",
-                        "microphone": "'none'",
-                        "camera": "'none'",
-                    },
-                )
-
-                if not force_https:
-                    if not force_https_config:
-                        logger.warning(
-                            "HTTPS forcing disabled by FORCE_HTTPS=false. "
-                            "This is NOT recommended for public deployments!"
-                        )
-                    elif proxy_trusted:
-                        logger.info(
-                            "HTTPS forcing disabled - reverse proxy handles SSL"
-                        )
-                logger.info(
-                    f"Security headers enabled (Talisman, force_https={force_https})"
-                )
-        else:
-            logger.info(
-                f"Security headers disabled in {config_instance.environment} environment"
-            )
-
     except Exception as db_init_error:
         from utils.database_error_formatter import (
             create_database_exception,
@@ -476,6 +453,50 @@ def create_app(config_name=None):
         db_error = create_database_exception(db_init_error)
         logger.error(f"Failed to initialize database extensions: {db_error}")
         raise db_error
+
+    # Add security headers in every environment; talisman_options
+    # relaxes HTTPS redirects and HSTS outside production
+    try:
+        from flask_talisman import Talisman
+    except ImportError:
+        logger.warning(
+            "flask-talisman not installed. Security headers disabled. "
+            "Install with: pip install flask-talisman"
+        )
+        Talisman = None
+
+    if Talisman:
+        is_production = config_instance.environment == "production"
+
+        # Determine if we should force HTTPS:
+        # - If behind reverse proxy (nginx), it handles SSL termination
+        # - User can explicitly disable via FORCE_HTTPS=false
+        force_https_config = getattr(config_instance, "FORCE_HTTPS", True)
+        force_https = force_https_config and not proxy_trusted
+
+        options = talisman_options(
+            config_instance.environment,
+            force_https=force_https,
+            session_cookie_secure=app.config["SESSION_COOKIE_SECURE"],
+        )
+        Talisman(app, **options)
+
+        if is_production and not force_https:
+            if not force_https_config:
+                logger.warning(
+                    "HTTPS forcing disabled by FORCE_HTTPS=false. "
+                    "This is NOT recommended for public deployments!"
+                )
+            elif proxy_trusted:
+                logger.info(
+                    "HTTPS forcing disabled - reverse proxy handles SSL"
+                )
+        logger.info(
+            f"Security headers enabled (Talisman, "
+            f"environment={config_instance.environment}, "
+            f"force_https={options['force_https']}, "
+            f"hsts={options['strict_transport_security']})"
+        )
 
     # Configure scoped sessions for thread safety
     with app.app_context():
@@ -492,8 +513,6 @@ def create_app(config_name=None):
         db.Model.metadata.create_all(bind=db.engine, checkfirst=True)
 
         # Initialize stream manager and attach to Flask app
-        from services.stream_manager import StreamManager
-
         app.stream_manager = StreamManager(app_context_factory=app_context_factory)
 
         # Initialize plugin manager and attach to Flask app
@@ -506,12 +525,11 @@ def create_app(config_name=None):
         # Reconcile the installed-plugin registry with the filesystem
         # (grandfathers manually placed plugins into whitelist + DB)
         try:
-            with app.app_context():
-                from services.plugin_admin_service import sync_plugin_registry
+            from services.plugin_admin_service import sync_plugin_registry
 
-                sync_plugin_registry()
-                app.plugin_manager.reload_plugin_config()
-                app.plugin_manager.load_external_plugins()
+            sync_plugin_registry()
+            app.plugin_manager.reload_plugin_config()
+            app.plugin_manager.load_external_plugins()
         except Exception as e:
             logger.warning(f"Plugin registry sync failed (non-fatal): {e}")
 
@@ -838,6 +856,29 @@ def initialize_admin_user_if_needed():
         add_startup_progress(f"Error during admin user bootstrap: {e}")
 
 
+def migrate_legacy_encryption_if_needed():
+    """Re-encrypt values still using the legacy fixed PBKDF2 salt"""
+    try:
+        from services.encryption_service import get_encryption_service
+
+        add_startup_progress("Checking for legacy encrypted values...")
+        with app.app_context():
+            result = get_encryption_service().migrate_legacy_values()
+
+        if not result["success"]:
+            add_startup_progress(
+                "Warning: legacy encrypted values not migrated (still readable)"
+            )
+        elif result["migrated"]:
+            add_startup_progress(
+                f"✓ Re-encrypted {result['migrated']} legacy value(s)"
+            )
+
+    except Exception as e:
+        logger.error(f"Error during legacy encryption migration: {e}")
+        add_startup_progress(f"Error during legacy encryption migration: {e}")
+
+
 def start_active_streams():
     """Start all active streams with enhanced logging and proper error handling."""
     from flask import current_app
@@ -1019,16 +1060,16 @@ def start_active_streams():
                 )
                 failed_count += 1
 
-            # Log final results for single worker deployment
-            logger.info("=" * 50)
-            logger.info("Stream Startup Results:")
-            logger.info(f"Started: {started_count}")
-            logger.info(f" Failed: {failed_count}")
-            logger.info(f"  Total: {len(active_streams)}")
-            logger.info(
-                f"Success Rate: {(started_count / len(active_streams) * 100):.1f}%"
-            )
-            logger.info("=" * 50)
+        # Log final results for single worker deployment
+        logger.info("=" * 50)
+        logger.info("Stream Startup Results:")
+        logger.info(f"Started: {started_count}")
+        logger.info(f" Failed: {failed_count}")
+        logger.info(f"  Total: {len(active_streams)}")
+        logger.info(
+            f"Success Rate: {(started_count / len(active_streams) * 100):.1f}%"
+        )
+        logger.info("=" * 50)
 
         add_startup_progress(
             f"Stream startup complete: {started_count} started, {failed_count} failed"
@@ -1320,29 +1361,18 @@ def setup_error_handlers(app):
         """Handle uncaught exceptions"""
         logging.error(f"Unhandled exception: {e}", exc_info=True)
 
-        # Check if this is a raw database exception that should be converted
-        exception_type = type(e).__name__
-        exception_str = str(e).lower()
+        # Check if this is a raw database exception that should be converted.
+        # Classify by exception class: name and message substrings misfiled
+        # errors such as EncryptionDataError or TAK "connection" failures.
+        from sqlalchemy.exc import SQLAlchemyError
 
-        if any(
-            db_indicator in exception_str
-            for db_indicator in [
-                "psycopg2",
-                "mysql",
-                "sqlite",
-                "sqlalchemy",
-                "database",
-                "connection",
-            ]
-        ) or any(
-            db_type in exception_type.lower()
-            for db_type in [
-                "operational",
-                "integrity",
-                "programming",
-                "data",
-                "internal",
-            ]
+        exception_module = type(e).__module__.split(".")[0]
+        if isinstance(e, SQLAlchemyError) or exception_module in (
+            "sqlite3",
+            "psycopg2",
+            "pymysql",
+            "MySQLdb",
+            "mysql",
         ):
             # This looks like a database error - convert it to user-friendly format
             from utils.database_error_formatter import (
@@ -1501,6 +1531,9 @@ def delayed_startup():
             # Initialize admin user if needed
             add_startup_progress("Checking admin user bootstrap...")
             initialize_admin_user_if_needed()
+
+            # Move legacy fixed-salt encrypted values to random salts
+            migrate_legacy_encryption_if_needed()
 
             # Start active streams
             add_startup_progress("Starting active streams...")

@@ -1,5 +1,157 @@
 # TrakBridge Release Notes
 
+## Version 2.3.0 - Security Cleanup, Private-CA TAK Servers & Random Encryption Salts
+
+**Release Date:** December 03, 2026
+**Focus: Clearing the full cleanup_spec security backlog: LDAP injection, open redirect, spoofable client IPs and TAK TLS trust. Plus per-TAK-server CA upload, random PBKDF2 salts with an automatic one-way migration, security headers in every environment, and true-UTC CoT times**
+
+TrakBridge 2.3.0 works through every open item in the internal cleanup review, from the critical authentication findings down to the low-priority efficiency items. It also adds one operator-facing feature: you can upload a CA certificate for a TAK server, so servers on a private CA can be verified without turning verification off.
+
+This is a minor release, not a patch, for two reasons. There is a schema migration (`add_tak_server_ca_cert`), and stored secrets are re-encrypted into a new format on first startup. **After 2.3.0 has started once, an older TrakBridge build can no longer read stored TAK certificate passwords or plugin secrets.** Take a database backup before upgrading. See Upgrade Notes.
+
+---
+
+### AUTHENTICATION
+
+#### LDAP user search escapes filter metacharacters
+**cleanup_spec 1.1: LDAP filter injection**
+
+The LDAP provider built its user-search filter by formatting the submitted username straight into the filter string. A username containing `*`, `(`, `)` or `\` could change the filter's meaning: matching other accounts, or probing directory attributes one character at a time. Usernames are now escaped with `ldap3`'s `escape_filter_chars` before they reach the filter.
+
+#### Post-login redirects stay on this site
+**cleanup_spec 1.2: open redirect**
+
+The login flow followed the `next` parameter wherever it pointed, so a crafted link could send a freshly authenticated user to an attacker's look-alike page. Redirect targets are now validated: only relative paths on this site are followed, and anything else falls back to the default landing page.
+
+#### Admin-reset temporary passwords are shown once
+**cleanup_spec 1.3**
+
+An admin password reset used to put the temporary password in a flash message, which is stored in the session cookie. Flask's cookie session is signed, not encrypted, so the password sat readable in the browser. The reset now renders a one-time page, served with `Cache-Control: no-store`, that shows the password once. The user must change it at first login. API-key creation responses are now `no-store` too, so a new key can't be recovered from the browser cache.
+
+#### Unsupported `X-API-Key` header no longer advertised
+**cleanup_spec 1.4**
+
+The OpenAPI document, the Administrator Guide and the API Reference all described an `X-API-Key` header scheme that the API never accepted. Only `Authorization: Bearer tb_pat_…` is supported, and that is now the only scheme documented.
+
+#### Client IP comes from the trusted proxy, not the request header
+**cleanup_spec 2.6: spoofable X-Forwarded-For**
+
+The session IP recorded at login and the key used for login rate limiting and lockout both came from the leftmost `X-Forwarded-For` entry. That entry is whatever the client sends, so an attacker could rotate it on every attempt and never trip the IP lockout. Both now use `request.remote_addr`, which werkzeug's ProxyFix sets from the address the trusted proxy actually saw (`PROXY_TRUSTED` / `TRUSTED_PROXY_COUNT`). Without a trusted proxy, it is the socket peer address.
+
+#### Forced password change: lockout and password policy
+**cleanup_spec 3.4**
+
+The forced-change page that follows an admin reset or password expiry already sat inside the auth blueprint's 10-per-minute IP rate limit. Two things were missing:
+
+- **Wrong current-password attempts now count toward the same per-user and per-IP lockout as login, and are audit-logged.** The attempt that reaches the limit ends the pending change and returns the user to the login page. A locked account can't start a new change until the lockout expires.
+- **The new password must now meet the same policy as `/auth/change-password` and must differ from the current one.** Before, a forced change could set the password to `a`, or keep the admin's temporary password.
+
+---
+
+### TAK SERVER TLS
+
+#### The whole CA chain is trusted
+**cleanup_spec 3.2: no custom CA support in the TAK SSL context**
+
+Both TAK connection paths (the pytak worker and the direct sender) trusted only the *first* CA certificate in the client P12, so a TAK server whose certificate was issued by an intermediate CA failed verification. The connection tester had the same bug. Every CA in the P12 is now trusted.
+
+When the P12 carried no CA at all, the pytak path trusted *nothing*: pytak builds a bare SSL context with no system CAs. The usual workaround was to switch verification off. When no CA is configured, connections now verify against the system trust store (certifi). Verification is still enforced: an unknown CA is still rejected. The connection tester used to suggest disabling verification in this case; it now suggests uploading the CA instead.
+
+#### Upload a CA certificate per TAK server
+**New: private-CA TAK servers without disabling verification**
+
+The TAK server create and edit forms have a new **CA Certificate** upload, and the detail page shows the stored filename. It accepts PEM (a single certificate or a chain) or DER, up to 50 KB, and is always stored as PEM. The uploaded CA is trusted alongside the P12's own chain by the worker, the direct sender and **Test Connection**. On the edit page, a checkbox removes it. The JSON API accepts `ca_cert_base64`, `ca_cert_filename` and `remove_ca_cert`.
+
+Stream CA uploads now use the same validator. Before, a DER-encoded stream CA was stored as raw DER and then failed at connect time; it is now converted to PEM on upload. Rows already stored as DER still load.
+
+#### Client certificate temp files are removed after the handshake
+**cleanup_spec 2.1**
+
+To hand the TAK P12 to pytak, TrakBridge writes the client certificate and private key to temporary PEM files. They were left on disk for the life of the container. They are now deleted as soon as the TLS handshake finishes, and cleanup deletes only files TrakBridge itself recorded, so it can never touch a shared file such as the system CA bundle.
+
+#### TAK server pages show the real certificate state
+The TAK server pages referred to model fields that don't exist. As a result, the edit page never showed the "Current Certificate" notice, and the detail page always showed `client.p12` with an unlocked password icon. Both now show the stored filename and whether a password is set.
+
+⚠️ The sample PyTAK config on the detail page printed password fields as values. Had those field names been corrected naively, the page would have shown the stored certificate password. Both password lines now show placeholders.
+
+---
+
+### ENCRYPTION AT REST
+
+#### Random PBKDF2 salts, carried in the ciphertext
+**cleanup_spec 3.3: deterministic PBKDF2 salt**
+
+Stored secrets (TAK certificate passwords and sensitive plugin config fields) are encrypted with a key derived from `TB_MASTER_KEY` using PBKDF2. The salt was computed from a fixed string, so every install with the default `TB_ID` shared one salt.
+
+New values are written as `ENC:v2:<salt>:<token>`. Each process picks a random 16-byte salt and stores it in every value it encrypts, so there is no new file or setting to back up and no new way to lose data. Derived keys are cached per salt, so the 100k-iteration key derivation still runs only once per process.
+
+`ENC:v1` and older `ENC:` values still decrypt. On startup, TrakBridge re-encrypts every legacy value in a single transaction: TAK certificate passwords, plus every encrypted value anywhere in a stream's plugin config. The startup log reports `Re-encrypted N legacy value(s) with a random salt`. If any legacy value can't be decrypted (for example, one encrypted under a different master key), nothing is changed, legacy values stay readable, and an error is logged on every startup until that value is fixed or cleared.
+
+---
+
+### WEB SECURITY HEADERS
+
+#### Talisman applies in every environment
+**Phase 4 L-1**
+
+Security headers (CSP, `X-Frame-Options: DENY`, Referrer-Policy and the feature policy) used to be sent only in production, so a page that broke the CSP was only found in production. The same policies now apply everywhere. Outside production there is no HTTPS redirect and no HSTS, which would otherwise stick to `localhost` in the browser.
+
+The session cookie's `Secure` flag now always follows `SESSION_COOKIE_SECURE`. Talisman's own default forced it on for every request, which silently overrode an operator's explicit `SESSION_COOKIE_SECURE=false` in production, even though TrakBridge logged a warning as if the setting had taken effect.
+
+---
+
+### COT PROCESSING
+
+#### Event times are true UTC
+**cleanup_spec 3.7**
+
+CoT times are written with a trailing `Z` (meaning UTC), but two kinds of non-UTC value reached that formatter. A plugin timestamp with an offset, such as `…T10:00:00+04:00`, had its offset stripped rather than converted, so it went out as `10:00Z` instead of `06:00Z`. Points with no usable timestamp used local `datetime.now()`, so on a host not running in UTC they were off by the host's UTC offset. Both event builders now convert every time to UTC. Naive plugin datetimes are taken as UTC, and an unparseable timestamp falls back to the current UTC time with a warning. Hosts running in UTC, which includes most containers, saw no symptom.
+
+#### Bounded receive routing
+**cleanup_spec 2.4 / 2.5**
+
+Every CoT message received from a TAK server spawned its own untracked routing task, with no limit on how many could be in flight and nothing keeping a reference to them. Routing now runs on a fixed pool of 8 workers fed by a buffer of 1,000 messages per connection. When the buffer is full the *oldest* waiting message is dropped, because newer positions matter more. Drops are counted (`rx_messages_dropped` in worker status) and logged at most once a minute.
+
+The stream lookup for each received message used to be a database query run on the event loop. It is now cached per TAK server for 10 seconds, and the cache is cleared whenever a stream is created, updated or deleted.
+
+#### Custom CoT attributes are length-limited
+**cleanup_spec 3.6**
+
+Plugins can attach custom XML to CoT events, and some (liveuamap, for example) build it from external API data. Custom values over 1,024 characters and names over 64 characters are now dropped with a warning, rather than copied into the event. They are dropped, not truncated, because a cut-off icon path or symbol code would be silently wrong. The rest of the event is still sent. Event-level attribute names are now validated as well.
+
+#### Identity UID and CoT parsing hardening
+**Phase 4 SEC-7 / SEC-8 / EFF-8**
+
+- **Random suffix.** The TrakBridge identity UID suffix now comes from `secrets`, not `random`.
+- **Clean server name in the UID.** The TAK server name used in that UID is reduced to letters, digits and hyphens, so a name like `Ops TAK #1` gives `trakbridge-Ops-TAK-1-123456`.
+- **Safer parsing.** The two remaining CoT parses that used the standard library's XML parser now use defusedxml, which refuses entity declarations instead of expanding them.
+
+#### Smaller fixes
+- **Outbound WebSocket:** the handshake now honours `timeout_seconds`. A server that accepted TCP but never completed the upgrade used to hang the plugin.
+- **MQTT:** callbacks migrated to paho-mqtt's v2 API, which removes the v1 deprecation warnings.
+- **Receive path:** the CoT extractor scans the buffer once instead of twice.
+- **Stats writes:** output message counts are written to the database off the event loop. Messages counted during a write are kept, and a failed write is retried on the next flush instead of being lost.
+- **Dead code:** removed the unused `_transmit_events_batch` / `_process_transmission_batches` stubs.
+- **app.py:**
+  - The stream startup summary is logged once, not after every stream.
+  - Errors from encryption, TAK connections and security-header setup are no longer misreported as database errors.
+  - Unused imports removed.
+
+---
+
+### UPGRADE NOTES
+
+- **Back up the database before upgrading. Downgrading after 2.3.0 has started is not supported.** On first startup, stored TAK certificate passwords and plugin secrets are re-encrypted into the `ENC:v2` format, which 2.2.x can't read. To roll back, restore the pre-upgrade backup; otherwise those secrets have to be re-entered.
+- **Check the startup log for the encryption migration.** Expect `Re-encrypted N legacy value(s) with a random salt`, or nothing if there was nothing to migrate. `Legacy encryption migration failed` means some value doesn't decrypt with the current `TB_MASTER_KEY`. TrakBridge keeps working with the legacy values; fix or clear the named value and restart.
+- **Schema migration: `add_tak_server_ca_cert`.** The Docker entrypoint applies it automatically. If you run TrakBridge from source, run `flask db upgrade` before starting.
+- **Security headers are now sent in development and staging too.** If a page or a custom plugin template loads scripts, styles or fonts from a host the CSP doesn't allow, it will now break outside production as well. Check the browser console.
+- **`SESSION_COOKIE_SECURE=false` now takes effect in production.** Before, it was silently overridden to `true`. Only deployments that set it explicitly are affected.
+- **The identity UID changes for TAK servers whose names contain spaces or symbols.** TAK clients will see TrakBridge appear as a new contact once; the old one goes stale within 60 seconds. Names made only of letters, digits and hyphens keep their UID.
+- **TAK servers that only connected with verification turned off may now verify.** With the system trust store fallback and CA upload, consider turning **Verify SSL** back on.
+- **The client IP for login rate limiting now comes from the trusted proxy.** Behind a reverse proxy, make sure `PROXY_TRUSTED=true` and `TRUSTED_PROXY_COUNT` matches your proxy chain. With `PROXY_TRUSTED=true` but no `TRUSTED_PROXY_COUNT`, every user shares the proxy's IP and its rate limit.
+
+---
+
 ## Version 2.2.1 - Threat-Model Follow-Up & Sideload Signature Enforcement
 
 **Release Date:** October 15, 2026

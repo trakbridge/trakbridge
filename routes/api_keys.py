@@ -35,6 +35,7 @@ from flask import (
     flash,
     g,
     jsonify,
+    make_response,
     redirect,
     render_template,
     request,
@@ -366,13 +367,21 @@ def create_key():
         "Save this token now — it will not be shown again."
     )
 
+    # Both responses carry the plaintext token; keep them out of
+    # browser and proxy caches.
     if request.is_json:
-        return jsonify(payload), 201
-    return render_template(
-        "auth/api_key_created.html",
-        user=user,
-        key=payload,
-    )
+        response = make_response(jsonify(payload), 201)
+    else:
+        response = make_response(
+            render_template(
+                "auth/api_key_created.html",
+                user=user,
+                key=payload,
+            )
+        )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return response
 
 
 @bp.route("/<int:key_id>/revoke", methods=["POST"])

@@ -231,7 +231,7 @@ class TestTakHealthCheckTuning:
                 new=AsyncMock(return_value=tak_server),
             ),
             patch.object(
-                service, "_create_pytak_config", new=AsyncMock(return_value={})
+                service, "_create_pytak_config", new=MagicMock(return_value={})
             ),
             patch(
                 "services.cot_service_integration.pytak.protocol_factory",
@@ -281,7 +281,7 @@ class TestProbeCleanupNotHealthSignal:
                 new=AsyncMock(return_value=tak_server),
             ),
             patch.object(
-                service, "_create_pytak_config", new=AsyncMock(return_value={})
+                service, "_create_pytak_config", new=MagicMock(return_value={})
             ),
             patch(
                 "services.cot_service_integration.pytak.protocol_factory",
