@@ -124,6 +124,13 @@
                                 <span class="status-dot"></span>
                                 {% if stream.is_active %}Active{% else %}Inactive{% endif %}
                             </span>
+                            {% if stream.last_error %}
+                                <div class="stream-error small text-danger mt-1"
+                                     data-bs-toggle="tooltip"
+                                     title="{{ stream.last_error }}">
+                                    <i class="fas fa-exclamation-triangle me-1"></i>{{ stream.last_error | truncate(80) }}
+                                </div>
+                            {% endif %}
                         </td>
                         <td>
                             {% if stream.last_poll_date %}

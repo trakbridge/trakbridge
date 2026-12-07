@@ -28,9 +28,6 @@ plugin_settings:
   # Maximum number of plugins to load (safety limit)
   max_plugins: 50
 
-  # Whether to validate plugin signatures (future feature)
-  validate_signatures: false
-
   # Allow sideloading of UNSIGNED community-tier plugins from
   # external_plugins/ at startup. Signed plugins are always loaded.
   # Pro/enterprise plugins are ALWAYS refused if unsigned regardless
