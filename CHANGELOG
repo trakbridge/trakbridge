@@ -1,4 +1,28 @@
-## [v2.3.0] - TBD
+## [v2.3.1] - TBD
+
+### Fixed
+- **Stream start failures explain themselves:**
+  - Start and Restart check that the stream's plugin can be created with its stored config before starting. On failure they return `Failed to start stream: <reason>` / `Failed to restart stream: <reason>` and store the reason in `last_error`.
+  - A refused Start leaves the stream disabled, so it doesn't fail again on every boot.
+  - Reasons cover: a sideloaded plugin refused by the signature or licence-tier gate, a plugin that isn't installed, and a config that fails validation.
+- **Stream list:** shows `last_error` under the status badge (truncated, full text on hover).
+- **`PluginManager`:** a plugin registered after being refused at load time is no longer reported as refused.
+
+### Added
+- **Startup stream audit:** before active streams start, every stream is checked; each one that can't start is logged with its reason and gets it as `last_error`, followed by a `N stream(s) cannot start` summary.
+- **`PluginManager.skipped_plugins`:** the reason each sideloaded plugin was refused, keyed by plugin name.
+- **`PluginManager.describe_plugin_failure()`:** an operator-readable reason a plugin can't be created, or `None`.
+- **`services/stream_preflight.py`:** `plugin_failure_reason`, `record_start_failure`, `audit_stream_plugins`.
+
+### Docs
+- **Release notes:** "Upgrading from 2.2.0 or earlier" section under 2.3.0, covering the 2.2.1 sideload signature gate and inbound config validation.
+- **Administrator Guide, external plugins:** the example `plugins.yaml` now matches the real file (`allowed_plugin_modules`, `plugin_settings.allow_community_sideload`). The keys that don't exist (`external_paths`, `security.validate_signatures`, `require_manifest`, `sandbox_execution`) are removed. The guide no longer claims plugins are sandboxed or resource-limited; it says they run with TrakBridge's full permissions.
+- **`plugins.yaml`:** the unused `validate_signatures` setting is removed.
+
+### Internal
+- **New test file:** `tests/unit/test_stream_start_diagnostics.py` (19 tests), using real unsigned sideloads (loose module and package), the real Start route with CSRF, and the real `delayed_startup` ordering.
+
+## [v2.3.0] - 2026-12-03
 
 ### Security
 - **LDAP filter injection (cleanup_spec 1.1):** the user-search username is now escaped with `escape_filter_chars`.

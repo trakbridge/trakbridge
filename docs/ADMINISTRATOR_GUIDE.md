@@ -268,21 +268,22 @@ Monitor and manage plugin-specific configurations:
 Configure external plugin loading in `config/settings/plugins.yaml`:
 
 ```yaml
-plugins:
-  external_paths:
-    - /app/external_plugins
-    - /opt/trakbridge/plugins
-    - ~/.trakbridge/plugins
-  
-  allowed_plugin_modules:
-    - external_plugins.custom_tracker
-    - external_plugins.enterprise_gps
-    - external_plugins.special_osint
-  
-  security:
-    require_manifest: true
-    sandbox_execution: true
+# Every external plugin must be listed here to load
+allowed_plugin_modules:
+  - external_plugins.custom_tracker
+  - external_plugins.enterprise_gps
+
+plugin_settings:
+  auto_discovery: true
+  max_plugins: 50
+
+  # Unsigned community-tier plugins in external_plugins/ are skipped
+  # unless this is true. Signed plugins always load; unsigned pro and
+  # enterprise plugins are always refused.
+  allow_community_sideload: false
 ```
+
+External plugins are loaded from `/app/external_plugins` (see the volume mount below). Plugins there must be signed; see *Plugin Signing* in `docs/PLUGIN_SECURITY.md`. A skipped plugin is named in the startup log, and any stream that uses it shows the reason as its Last Error.
 
 ##### External Plugin Deployment
 **Docker Volume Mounting**:
@@ -294,10 +295,10 @@ volumes:
 ```
 
 **Plugin Validation and Security**:
-- Signature verification for plugin authenticity
-- Manifest validation for plugin metadata
-- Sandboxed execution environment
-- Resource usage monitoring and limits
+- Signature verification for plugin authenticity (Ed25519)
+- Module allow-list: only modules in `allowed_plugin_modules` load
+- Manifest validation (`plugin.yaml`) for packaged plugins, including licence-tier checks
+- Plugins run in the TrakBridge process with its full permissions. There is no sandbox, so only install plugins you trust.
 
 ### Database Administration
 
