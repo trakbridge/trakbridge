@@ -44,6 +44,7 @@ from typing import Any, Dict, Optional
 # Local application imports
 from models.stream import Stream
 from services.exceptions import DatabaseError, StreamConfigurationError
+from services.stream_preflight import plugin_failure_reason, record_start_failure
 
 # Worker coordination import removed for single worker deployment
 
@@ -326,6 +327,16 @@ class StreamOperationsService:
             # First, ensure the stream is enabled in the database
             stream = Stream.query.get_or_404(stream_id)
 
+            # Refuse before enabling, so a stream that can't start
+            # doesn't auto-start on the next boot either
+            reason = plugin_failure_reason(stream)
+            if reason:
+                record_start_failure(stream, reason)
+                return {
+                    "success": False,
+                    "error": f"Failed to start stream: {reason}",
+                }
+
             # Enable the stream if it's not already enabled
             if not stream.is_active:
                 stream.is_active = True
@@ -379,6 +390,15 @@ class StreamOperationsService:
     def restart_stream(self, stream_id: int) -> Dict[str, Any]:
         """Restart a stream"""
         try:
+            stream = Stream.query.get_or_404(stream_id)
+            reason = plugin_failure_reason(stream)
+            if reason:
+                record_start_failure(stream, reason)
+                return {
+                    "success": False,
+                    "error": f"Failed to restart stream: {reason}",
+                }
+
             # Invalidate plugin cache before restart (cleanup old connections)
             from services.cot_service import get_cot_service
             cot_service = get_cot_service()

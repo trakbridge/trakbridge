@@ -39,6 +39,7 @@ from database import db
 from services.cli.version_commands import register_version_commands
 from services.logging_service import setup_logging
 from services.stream_manager import StreamManager
+from services.stream_preflight import audit_stream_plugins
 from services.version import get_version, is_development_build
 
 # Initialize extensions
@@ -1534,6 +1535,10 @@ def delayed_startup():
 
             # Move legacy fixed-salt encrypted values to random salts
             migrate_legacy_encryption_if_needed()
+
+            # Flag streams whose plugin can't be created, with the reason
+            add_startup_progress("Checking stream plugins...")
+            audit_stream_plugins()
 
             # Start active streams
             add_startup_progress("Starting active streams...")

@@ -280,7 +280,6 @@ plugins:
     - external_plugins.special_osint
   
   security:
-    validate_signatures: true
     require_manifest: true
     sandbox_execution: true
 ```
