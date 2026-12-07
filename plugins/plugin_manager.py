@@ -68,6 +68,9 @@ class PluginManager:
         # Pro/enterprise plugins are never permitted unsigned, regardless
         # of this flag.
         self._allow_community_sideload: bool = False
+        # Sideloaded plugins refused at load time, keyed by plugin name,
+        # with the reason, so a stream that uses one can say why.
+        self.skipped_plugins: Dict[str, str] = {}
         self._load_allowed_plugins_config()
 
     def _load_allowed_plugins_config(self):
@@ -268,15 +271,20 @@ class PluginManager:
                                 "operator opted in."
                             )
                         else:
-                            logger.warning(
-                                f"Skipping sideloaded plugin "
-                                f"'{filename}': signature status "
-                                f"{sig_status}. Set "
+                            reason = (
+                                f"signature status {sig_status}. Set "
                                 "plugin_settings.allow_community_sideload"
                                 "=true in config/settings/plugins.yaml "
                                 "to allow unsigned community-tier "
                                 "sideload."
                             )
+                            logger.warning(
+                                f"Skipping sideloaded plugin "
+                                f"'{filename}': {reason}"
+                            )
+                            # Loose files are never imported, so the
+                            # file name stands in for the plugin name.
+                            self.skipped_plugins[module_name] = reason
                             continue
 
                     try:
@@ -392,11 +400,14 @@ class PluginManager:
                 from services.license_service import get_license_service
 
                 if not get_license_service().is_tier_allowed(tier):
-                    logger.warning(
-                        f"Skipping package plugin '{plugin_id}': requires "
-                        f"'{tier}' tier, current licence is "
+                    reason = (
+                        f"requires '{tier}' tier, current licence is "
                         f"'{get_license_service().get_tier()}'"
                     )
+                    logger.warning(
+                        f"Skipping package plugin '{plugin_id}': {reason}"
+                    )
+                    self.skipped_plugins[plugin_id] = reason
                     continue
 
                 # V1/V2 signature gate. Signed → always load. Unsigned or
@@ -419,8 +430,7 @@ class PluginManager:
                             "is trusted only because the operator opted in."
                         )
                     else:
-                        logger.warning(
-                            f"Skipping package plugin '{plugin_id}': "
+                        reason = (
                             f"signature status {sig_status}. "
                             f"Tier '{tier_lower}' requires a valid "
                             "signature. Set "
@@ -429,6 +439,10 @@ class PluginManager:
                             "unsigned community-tier plugins (does NOT "
                             "cover pro/enterprise)."
                         )
+                        logger.warning(
+                            f"Skipping package plugin '{plugin_id}': {reason}"
+                        )
+                        self.skipped_plugins[plugin_id] = reason
                         continue
 
                 entry_point = manifest.get("entry_point", "")
@@ -607,6 +621,8 @@ class PluginManager:
                 return
 
         self.plugins[plugin_name] = plugin_class
+        # A plugin refused earlier and now registered is no longer refused
+        self.skipped_plugins.pop(plugin_name, None)
         logger.info(f"Registered plugin: {plugin_name}")
 
     @staticmethod
@@ -720,6 +736,40 @@ class PluginManager:
                 },
             )
             return None
+
+    def describe_plugin_failure(
+        self, plugin_name: str, config: Union[Dict, str, None] = None
+    ) -> Optional[str]:
+        """
+        Explain why get_plugin() would fail for this plugin and config.
+
+        Returns None when the plugin can be created, otherwise a reason
+        written for operators: the plugin was refused at load time, is not
+        installed, or rejected its configuration.
+        """
+        if plugin_name not in self.plugins:
+            if plugin_name in self.skipped_plugins:
+                return (
+                    f"Plugin '{plugin_name}' was not loaded: "
+                    f"{self.skipped_plugins[plugin_name]}"
+                )
+            message = f"Plugin '{plugin_name}' is not installed."
+            if self.skipped_plugins:
+                skipped = ", ".join(sorted(self.skipped_plugins))
+                message += (
+                    f" Plugins refused at startup: {skipped}. "
+                    "Check the startup log for the reasons."
+                )
+            return message
+
+        normalized_config = self._validate_and_normalize_config(config)
+        try:
+            plugin_instance = self.plugins[plugin_name](normalized_config)
+            if not plugin_instance.validate_config():
+                return f"Plugin '{plugin_name}' rejected its configuration."
+        except Exception as e:
+            return str(e)
+        return None
 
     def list_plugins(self) -> List[str]:
         """List all registered plugin names"""

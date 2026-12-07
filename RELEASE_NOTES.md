@@ -1,5 +1,50 @@
 # TrakBridge Release Notes
 
+## Version 2.3.1 - Streams Explain Why They Can't Start
+
+**Release Date:** TBD
+**Focus: When a stream's plugin can't be created, TrakBridge now says why: on Start and Restart, in the stream list, and in the startup log**
+
+After upgrading to 2.2.1 or later, some operators found streams that would not start and showed only "Failed to start stream". The real reason (an unsigned sideloaded plugin that was skipped, or an inbound config that now fails validation) reached only the container log. TrakBridge 2.3.1 puts that reason in front of the operator.
+
+This is a straight upgrade from 2.3.0: no schema migration and no configuration changes.
+
+---
+
+### STREAM START DIAGNOSTICS
+
+#### Start and Restart give the reason
+Before a stream starts, TrakBridge now checks that its plugin can be created with the stored config. If it can't, Start and Restart refuse with the reason, for example:
+
+- `Failed to start stream: Plugin 'my_plugin' was not loaded: signature status unsigned. Set plugin_settings.allow_community_sideload=true in config/settings/plugins.yaml to allow unsigned community-tier sideload.`
+- `Failed to start stream: Plugin 'acme_tracker' is not installed.`
+- `Failed to start stream: Authentication Mode 'No Authentication' requires a non-empty Source IP Allowlist. Enter 0.0.0.0/0 to accept any IP, or switch to API Key authentication.`
+
+A refused Start leaves the stream disabled, so it doesn't fail again on every restart of the container.
+
+#### The stream list shows the last error
+The reason is stored as the stream's **Last Error**, which the detail and edit pages already show. The stream list now shows it under the status badge too, shortened, with the full text on hover. It clears when the stream next starts successfully.
+
+#### Startup flags every stream that can't start
+On startup, before active streams are started, every stream (active or not) is checked. Each one that can't start is logged with its reason and gets it as its Last Error, followed by a summary line:
+
+```text
+Stream 7 (Field Team Inbound) cannot start: …
+2 stream(s) cannot start; see the reasons above or each stream's Last Error
+```
+
+#### Refused sideloaded plugins are remembered
+When the signature or licence-tier gate refuses a plugin in `external_plugins/`, TrakBridge now keeps the reason. A stream that uses that plugin reports *why* it was refused instead of "not installed". If a stream's plugin isn't installed at all, the message lists any plugins that were refused at startup, in case one of them is the one it needs.
+
+---
+
+### UPGRADE NOTES
+
+- **Straight upgrade from 2.3.0.** No schema migration, no new settings.
+- **Streams that were already failing will show a Last Error after the first startup.** That is the startup check reporting an existing problem, not a new one. Fix the setting it names and start the stream. Upgrading from 2.2.0 or earlier? See *Upgrading from 2.2.0 or earlier* under 2.3.0.
+
+---
+
 ## Version 2.3.0 - Security Cleanup, Private-CA TAK Servers & Random Encryption Salts
 
 **Release Date:** December 03, 2026
@@ -149,6 +194,19 @@ Plugins can attach custom XML to CoT events, and some (liveuamap, for example) b
 - **The identity UID changes for TAK servers whose names contain spaces or symbols.** TAK clients will see TrakBridge appear as a new contact once; the old one goes stale within 60 seconds. Names made only of letters, digits and hyphens keep their UID.
 - **TAK servers that only connected with verification turned off may now verify.** With the system trust store fallback and CA upload, consider turning **Verify SSL** back on.
 - **The client IP for login rate limiting now comes from the trusted proxy.** Behind a reverse proxy, make sure `PROXY_TRUSTED=true` and `TRUSTED_PROXY_COUNT` matches your proxy chain. With `PROXY_TRUSTED=true` but no `TRUSTED_PROXY_COUNT`, every user shares the proxy's IP and its rate limit.
+
+#### Upgrading from 2.2.0 or earlier
+
+2.2.1 changed two things that can stop existing streams from starting, and an upgrade straight from 2.2.0 to 2.3.0 picks up both. A stream that fails with "Failed to create plugin instance" after the upgrade is almost always one of these.
+
+- **Plugins in `external_plugins/` must be signed.**
+  - Unsigned community plugins are skipped unless `plugin_settings.allow_community_sideload: true` is set in `config/settings/plugins.yaml`.
+  - Unsigned pro and enterprise plugins are always refused.
+  - The startup log names each skipped plugin (`Skipping sideloaded plugin …` or `Skipping package plugin …`).
+- **Inbound plugin configs are validated when a stream starts.** Settings that 2.2.0 accepted now fail:
+  - A **Generic Inbound** or **Generic XML Inbound** stream with *No Authentication* needs a Source IP Allowlist. Enter `0.0.0.0/0` to accept any IP, or switch to API key authentication.
+  - A **UDP Multicast Listener** source filter must list exact IPv4 addresses, not CIDR blocks, and the multicast group must be in 224.0.0.0/4.
+  - The log line `Failed to create plugin instance for '<plugin>': <reason>` gives the exact setting to fix.
 
 ---
 
