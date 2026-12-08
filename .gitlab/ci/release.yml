@@ -24,8 +24,24 @@
 #   - GHCR_USERNAME and GHCR_TOKEN configured in GitLab variables
 #     (PAT with write:packages scope on github.com/trakbridge)
 #   - DOCKERHUB_USERNAME and DOCKERHUB_TOKEN configured in GitLab variables
+#   - On tags, check-release-version must pass: the README's
+#     "**TrakBridge vX.Y.Z**" line must match the tag
 #
 # =============================================================================
+
+# Runs as soon as a tag is pushed (needs: []), so a stale README fails
+# the pipeline before build and deploy, not at manual release time.
+check-release-version:
+  stage: release
+  image: python:${PYTHON_VERSION}-slim
+  tags:
+    - docker
+  timeout: 5m
+  needs: []
+  script:
+    - python scripts/check_readme_version.py "$CI_COMMIT_TAG"
+  rules:
+    - if: $CI_COMMIT_TAG
 
 .release-common:
   stage: release
@@ -34,6 +50,9 @@
   timeout: 30m
   needs:
     - build-prod
+    # Only exists on tag pipelines; main-branch releases have no tag
+    - job: check-release-version
+      optional: true
   rules:
     - if: $CI_COMMIT_TAG
       when: manual
