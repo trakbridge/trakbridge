@@ -31,6 +31,7 @@ from typing import Any, Dict, List
 from plugins.base_plugin import BaseGPSPlugin, BaseOutputPlugin
 from plugins.plugin_manager import get_plugin_manager
 from services.cot_service import get_cot_service
+from services.cot_service_integration import QueuedCOTService
 
 
 class FeedUnavailableError(Exception):
@@ -1454,6 +1455,9 @@ class StreamWorker:
             self.logger.info(
                 f"Sending {len(cot_events)} events to server {server.name} (ID: {server.id})"
             )
+
+            # Link feed items to the bridge identity of this server (p-p)
+            cot_events = QueuedCOTService.add_parent_link(cot_events, server)
 
             # Use smart queue replacement for large batches to prevent accumulation
             if len(cot_events) >= 10:  # Use replacement logic for large batches

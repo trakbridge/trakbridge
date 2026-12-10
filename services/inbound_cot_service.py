@@ -6,7 +6,10 @@ ABOUTME: them to configured TAK servers via the existing queue infrastructure.
 import logging
 from typing import Any, Dict, List
 
-from services.cot_service_integration import get_queued_cot_service
+from services.cot_service_integration import (
+    QueuedCOTService,
+    get_queued_cot_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +95,9 @@ class InboundCOTService:
         """
         try:
             await cot_service.start_worker(server)
+
+            # Link feed items to the bridge identity of this server (p-p)
+            cot_events = QueuedCOTService.add_parent_link(cot_events, server)
 
             enqueued = 0
             for event in cot_events:
