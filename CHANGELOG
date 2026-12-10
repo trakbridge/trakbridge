@@ -7,6 +7,10 @@
   - Reasons cover: a sideloaded plugin refused by the signature or licence-tier gate, a plugin that isn't installed, and a config that fails validation.
 - **Stream list:** shows `last_error` under the status badge (truncated, full text on hover).
 - **`PluginManager`:** a plugin registered after being refused at load time is no longer reported as refused.
+- **Feed items no longer look like TAK clients (#37):**
+  - Feed items carry no `takv` element any more. It said "TAK client app" with `os="34"` (an Android API level), so receivers counted every item as an Android device.
+  - When the identity heartbeat is enabled for a TAK server, feed items sent to it carry a `<link relation="p-p">` pointing to that server's TrakBridge identity uid. Without identity there is no link.
+  - The identity heartbeat keeps `takv`, with the real operating system in `os`.
 
 ### Added
 - **Startup stream audit:** before active streams start, every stream is checked; each one that can't start is logged with its reason and gets it as `last_error`, followed by a `N stream(s) cannot start` summary.

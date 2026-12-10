@@ -66,10 +66,8 @@ class TestTeamMemberCOTGeneration:
         detail = root.find("detail")
         assert detail is not None
 
-        # Verify takv element (platform info)
-        takv = detail.find("takv")
-        assert takv is not None
-        assert takv.get("platform") == "TrakBridge"
+        # Feed items are not TAK clients, so no takv element (issue #37)
+        assert detail.find("takv") is None
 
         # Verify contact element for team members
         contact = detail.find("contact")

@@ -26,6 +26,7 @@ import asyncio
 import logging
 import math
 import os
+import platform as _platform
 import re
 import secrets
 import ssl
@@ -3552,14 +3553,9 @@ class QueuedCOTService:
             # Add detail element
             detail = etree.SubElement(cot_event, "detail")
 
-            # Add platform info (takv element) - use dynamic version
-            from services.version import get_version
-
-            takv = etree.SubElement(detail, "takv")
-            takv.set("os", "34")
-            takv.set("version", get_version())  # Dynamic version from version service
-            takv.set("device", "TrakBridge")
-            takv.set("platform", "TrakBridge")
+            # No takv element here: feed items are not TAK clients. The p-p
+            # link to the bridge identity is added per TAK server at fan-out
+            # time (see add_parent_link).
 
             # Check if this is a team member and add appropriate elements
             is_team_member = event_data.get("team_member_enabled", False)
@@ -3783,37 +3779,12 @@ class QueuedCOTService:
             # Don't raise - custom attributes are optional, shouldn't break CoT generation
 
     @staticmethod
-    def _generate_trakbridge_identity_cot(tak_server) -> Optional[bytes]:
+    def _get_identity_uid(tak_server) -> str:
+        """Return the TrakBridge identity uid for a TAK server.
+
+        The suffix is taken from the server object or the in-memory cache, or
+        generated and persisted, so the uid stays stable across restarts.
         """
-        Generate TrakBridge self-identity CoT message.
-
-        Creates a CoT message representing TrakBridge itself to the TAK server,
-        allowing it to appear in the roster and optionally on the map.
-
-        Args:
-            tak_server: TakServer model instance with identity configuration
-
-        Returns:
-            bytes: XML CoT message, or None if identity is disabled
-
-        Identity Types:
-            - With location: Team member (a-f-G-U-C) - appears on map
-            - Without location: Status-only (b-t-c-v) - roster presence only
-        """
-        from services.version import get_version
-
-        # Check if identity is explicitly enabled
-        if not getattr(tak_server, "identity_enabled", False):
-            return None
-
-        # Callsign is required when identity is enabled
-        if not tak_server.identity_callsign:
-            logger.warning(
-                f"Identity enabled for TAK server {tak_server.name} but no callsign set. "
-                f"Skipping identity announcement."
-            )
-            return None
-
         # Use UID suffix from server object, in-memory cache, or generate a new one
         # Persisting ensures the UID remains consistent across restarts and reconnections
         uid_suffix = (
@@ -3848,6 +3819,87 @@ class QueuedCOTService:
         # Build unique UID from a name reduced to letters, digits and hyphens
         safe_name = re.sub(r"[^A-Za-z0-9]+", "-", tak_server.name or "").strip("-")
         uid = f"trakbridge-{safe_name or f'server{tak_server.id}'}-{uid_suffix}"
+
+        return uid
+
+    @staticmethod
+    def add_parent_link(events: List[bytes], tak_server) -> List[bytes]:
+        """Add a p-p link to the bridge identity on feed items for a TAK server.
+
+        The link tells receivers which TAK entity produced the item, so feed
+        items are not mistaken for self-reporting clients. Events are returned
+        unchanged when the identity is disabled for the server, when they have
+        no detail element or already carry a p-p link.
+        """
+        if not getattr(tak_server, "identity_enabled", False):
+            return events
+        callsign = getattr(tak_server, "identity_callsign", None)
+        if not callsign:
+            return events
+
+        parent_uid = QueuedCOTService._get_identity_uid(tak_server)
+        has_location = bool(getattr(tak_server, "identity_location_mgrs", None))
+        parent_type = "a-f-G-U-C" if has_location else "b-t-c-v"
+        parser = etree.XMLParser(resolve_entities=False, no_network=True)
+
+        linked: List[bytes] = []
+        for event in events:
+            try:
+                root = etree.fromstring(event, parser)
+                detail = root.find("detail")
+                if detail is None or any(
+                    link.get("relation") == "p-p" for link in detail.findall("link")
+                ):
+                    linked.append(event)
+                    continue
+                link = etree.Element("link")
+                link.set("uid", parent_uid)
+                link.set("production_time", root.get("time", ""))
+                link.set("type", parent_type)
+                link.set("parent_callsign", callsign)
+                link.set("relation", "p-p")
+                detail.insert(0, link)
+                linked.append(
+                    etree.tostring(root, pretty_print=False, xml_declaration=False)
+                )
+            except Exception as e:
+                logger.warning(f"Could not add p-p link to event: {e}")
+                linked.append(event)
+        return linked
+
+    @staticmethod
+    def _generate_trakbridge_identity_cot(tak_server) -> Optional[bytes]:
+        """
+        Generate TrakBridge self-identity CoT message.
+
+        Creates a CoT message representing TrakBridge itself to the TAK server,
+        allowing it to appear in the roster and optionally on the map.
+
+        Args:
+            tak_server: TakServer model instance with identity configuration
+
+        Returns:
+            bytes: XML CoT message, or None if identity is disabled
+
+        Identity Types:
+            - With location: Team member (a-f-G-U-C) - appears on map
+            - Without location: Status-only (b-t-c-v) - roster presence only
+        """
+        from services.version import get_version
+
+        # Check if identity is explicitly enabled
+        if not getattr(tak_server, "identity_enabled", False):
+            return None
+
+        # Callsign is required when identity is enabled
+        if not tak_server.identity_callsign:
+            logger.warning(
+                f"Identity enabled for TAK server {tak_server.name} but no callsign set. "
+                f"Skipping identity announcement."
+            )
+            return None
+
+        uid = QueuedCOTService._get_identity_uid(tak_server)
 
         # Generate timestamps
         now = datetime.now(timezone.utc)
@@ -3903,7 +3955,7 @@ class QueuedCOTService:
 
         # Add platform info (takv element) with dynamic version
         takv = etree.SubElement(detail, "takv")
-        takv.set("os", "34")
+        takv.set("os", _platform.system() or "Linux")
         takv.set("version", get_version())
         takv.set("device", "TrakBridge")
         takv.set("platform", "TrakBridge")
